@@ -153,7 +153,8 @@ do {
         else { role = Controller.detectRole(root: root, appRoot: appRootURL) }
         // --no-git mirrors the app's one-minute tick, which reuses its cached Git map.
         let gitMap: [String: ProjectGitStatus]? = CommandLine.arguments.contains("--no-git") ? [:] : nil
-        let (values, _) = try Controller.snapshot(root: root, appRoot: appRootURL, role: role, gitMap: gitMap)
+        let mini = role == .client ? Controller.miniRuntime(root: root) : nil
+        let (values, _) = try Controller.snapshot(root: root, appRoot: appRootURL, role: role, gitMap: gitMap, miniRuntime: mini)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         print(String(decoding: try encoder.encode(values), as: UTF8.self)); exit(0)
     }

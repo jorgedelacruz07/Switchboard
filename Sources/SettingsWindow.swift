@@ -134,6 +134,7 @@ final class ProjectSettingsController: NSObject, NSWindowDelegate, NSTableViewDa
 
     private let root: URL
     private let appRoot: URL
+    private let role: MachineRole
     private let onSaved: () -> Void
     private let onSaving: (Bool) -> Void
     private let onClosed: () -> Void
@@ -148,10 +149,11 @@ final class ProjectSettingsController: NSObject, NSWindowDelegate, NSTableViewDa
     private var spinner: NSProgressIndicator?
     private var statusLabel: NSTextField?
 
-    init(root: URL, appRoot: URL, statuses: [ProjectStatus], entries: [String: RegistryEntry], prefs: MenuPreferences,
+    init(root: URL, appRoot: URL, statuses: [ProjectStatus], entries: [String: RegistryEntry], prefs: MenuPreferences, role: MachineRole,
          onSaved: @escaping () -> Void, onSaving: @escaping (Bool) -> Void, onClosed: @escaping () -> Void) {
         self.root = root
         self.appRoot = appRoot
+        self.role = role
         self.prefs = prefs
         self.onSaved = onSaved
         self.onSaving = onSaving
@@ -188,7 +190,8 @@ final class ProjectSettingsController: NSObject, NSWindowDelegate, NSTableViewDa
 
     private func makeContent() -> NSView {
         let content = NSView()
-        let header = NSTextField(wrappingLabelWithString: "Choose which projects the menu shows and in which order; this is saved for this Mac only. Production and API URLs are saved to workspace.registry.json in ~/Projects. Local ports come from project-dev.sh and are read-only.")
+        let linkNote = role == .host ? "Production and API URLs are saved to the workspace registry." : "Edit shared production and API URLs on the Mac Mini."
+        let header = NSTextField(wrappingLabelWithString: "Choose which projects the menu shows and in which order on this Mac. \(linkNote)")
         header.textColor = .secondaryLabelColor
 
         let table = SettingsTableView()
@@ -324,6 +327,7 @@ final class ProjectSettingsController: NSObject, NSWindowDelegate, NSTableViewDa
             field.lineBreakMode = .byTruncatingTail
             field.cell?.isScrollable = true
             field.isEnabled = item.registryID != nil
+            field.isEditable = role == .host
             field.placeholderString = item.registryID == nil ? "No registry entry" : (isProduction ? "https://example.com" : "https://api.example.com")
             field.setAccessibilityLabel("\(item.name) \(isProduction ? SettingsModel.productionField : SettingsModel.apiField)")
             field.delegate = self
@@ -372,7 +376,7 @@ final class ProjectSettingsController: NSObject, NSWindowDelegate, NSTableViewDa
     @objc private func save(_ sender: Any?) {
         guard !saving, let window else { return }
         window.makeFirstResponder(nil)
-        if let invalid = SettingsModel.firstInvalid(rows) {
+        if role == .host, let invalid = SettingsModel.firstInvalid(rows) {
             present("\(invalid.project): \(invalid.field) is not valid.",
                     info: "Use an https URL with a host and no user name or password, or leave the field empty to remove it. Nothing was saved.")
             return
@@ -383,15 +387,14 @@ final class ProjectSettingsController: NSObject, NSWindowDelegate, NSTableViewDa
             return
         }
         prefs = next
-        let changes = SettingsModel.registryChanges(original: original, edited: rows)
+        let changes = role == .host ? SettingsModel.registryChanges(original: original, edited: rows) : []
         guard !changes.isEmpty else {
             onSaved()
             window.close()
             return
         }
 
-        // writeLinks runs node for validation and Controller.command has no timeout, so the
-        // writes stay off the main thread; a hung validator must not freeze the menu bar.
+        // Registry validation runs off the main thread.
         // onSaving is held here, not through self, so the owner learns the end of a save
         // even when the window was closed (and this controller released) while it ran.
         setSaving(true)

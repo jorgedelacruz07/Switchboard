@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let appRoot: URL
     var role: MachineRole
     var remoteStatus = RemoteStatus()
+    var miniRuntime: MiniRuntime?
+    var roleRevision = 0
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let worker = DispatchQueue(label: "projects.menu.actions", qos: .utility)
     var statuses: [ProjectStatus] = []
@@ -22,12 +24,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastMessage = "Choose a project to start or stop"
     var refreshError: String?
     var refreshing = false
+    var refreshPending = false
     var tracking = false
     var timer: Timer?
     var gitTimer: Timer?
     var lastSnapshot: Date?
     var gitMap: [String: ProjectGitStatus] = [:]
     var gitRefreshing = false
+    var gitRefreshPending = false
     var lastGitRefresh: Date?
     var usageTimer: Timer?
     var providerStatusTimer: Timer?
@@ -168,28 +172,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func refresh(forceGit: Bool = false) {
         if forceGit { refreshGit(force: true) }
-        guard !refreshing else { return }
+        guard !refreshing else {
+            refreshPending = true
+            return
+        }
         refreshing = true
         lastSnapshot = Date()
         let root = self.root
-        let currentAppRoot = self.appRoot
         let currentRole = self.role
+        let revision = roleRevision
+        let mini = miniRuntime.flatMap { Date().timeIntervalSince($0.checkedAt) < RefreshPolicy.gitRefreshInterval + 60 ? $0 : nil }
         let cachedGit = self.gitMap
-        let readClaude = self.usageEnabled
         DispatchQueue.global(qos: .utility).async {
             // The cached Git map keeps this per-minute tick free of Git subprocesses.
-            let result = Result { try Controller.snapshot(root: root, appRoot: currentAppRoot, role: currentRole, gitMap: cachedGit) }
+            let result = Result { try Controller.snapshot(root: root, role: currentRole, gitMap: cachedGit, miniRuntime: mini) }
             // A missing or malformed registry yields no entries: the menu renders without links.
             let entries = Registry.entries(root: root)
             let portal = Controller.portalURL(root: root)
-            let loginReport = self.loginService.diagnostic()
-            // File read + account hash stay off the main thread.
-            let claudeUsage = readClaude ? UsageReader.claude(appRoot: currentAppRoot) : nil
             DispatchQueue.main.async {
-                self.loginReport = loginReport
                 self.refreshing = false
-                if self.usageEnabled, let claudeUsage, let index = self.usage.firstIndex(where: { $0.id == "claude" }) {
-                    self.usage[index] = claudeUsage
+                let pending = self.refreshPending
+                self.refreshPending = false
+                defer { if pending { self.refresh() } }
+                guard self.roleRevision == revision else {
+                    return
                 }
                 switch result {
                 case .success(let (values, remote)):
@@ -209,16 +215,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func refreshGit(force: Bool = false, fromMenuOpen: Bool = false) {
-        guard !gitRefreshing,
-              RefreshPolicy.shouldRefreshGit(lastGitRefresh: lastGitRefresh, force: force, fromMenuOpen: fromMenuOpen) else { return }
+        guard !gitRefreshing else {
+            gitRefreshPending = gitRefreshPending || force
+            return
+        }
+        guard RefreshPolicy.shouldRefreshGit(lastGitRefresh: lastGitRefresh, force: force, fromMenuOpen: fromMenuOpen) else { return }
         gitRefreshing = true
         lastGitRefresh = Date()
         let root = self.root
         let currentAppRoot = self.appRoot
+        let currentRole = self.role
+        let revision = roleRevision
         Self.gitRefreshQueue.async {
-            let map = Controller.workspaceGitStatuses(root: root, appRoot: currentAppRoot)
+            let loginReport = self.loginService.diagnostic()
+            if currentRole == .client {
+                let mini = Controller.miniRuntime(root: root)
+                DispatchQueue.main.async {
+                    guard self.roleRevision == revision else { return }
+                    self.miniRuntime = mini
+                    self.refresh()
+                }
+            }
+            let map = Controller.workspaceGitStatuses(root: root, appRoot: currentAppRoot, role: currentRole)
             DispatchQueue.main.async {
                 self.gitRefreshing = false
+                let pending = self.gitRefreshPending
+                self.gitRefreshPending = false
+                defer { if pending || self.roleRevision != revision { self.refreshGit(force: true) } }
+                self.loginReport = loginReport
+                guard self.roleRevision == revision else { return }
                 self.gitMap = map
                 self.statuses = Controller.applying(map, to: self.statuses)
                 self.updateStatusTitle()
@@ -371,24 +396,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if project.launcherManaged {
             if role == .client {
-                item("Sources and agents stay on Mac Mini", in: sub)
                 let isRemoteUp = status.state == .on || status.state == .partial
-                if isRemoteUp {
-                    item(project.ports.isEmpty ? "● Background task RUNNING on Mac Mini" : "● Remote dev server UP on Mac Mini", in: sub)
-                } else {
-                    item(project.ports.isEmpty ? "○ Background task STOPPED on Mac Mini" : "○ Remote dev server DOWN on Mac Mini", in: sub)
-                }
-                if !status.listening.isEmpty {
-                    item("● Ports forwarded locally: \(status.listening.map(String.init).joined(separator: ", "))", in: sub)
-                } else if !project.ports.isEmpty {
-                    item("○ Ports inactive (tunnel closed)", in: sub)
+                if let miniListening = status.miniListening {
+                    item("Listening on Mini: \(miniListening.isEmpty ? "None" : miniListening.map(String.init).joined(separator: ", "))", in: sub)
+                    item("Forwarded to Air: \(status.listening.isEmpty ? "None" : status.listening.map(String.init).joined(separator: ", "))", in: sub)
                 }
                 sub.addItem(.separator())
 
                 item("Actions", in: sub)
                 item("Start Remote Work", in: sub, action: #selector(control(_:)), value: ["start", project.key], enabled: MenuModel.remoteStartEnabled(busy: busy != nil, refreshFailed: refreshError != nil))
                 item(project.ports.isEmpty ? "Stop Remote Process" : "Stop Remote Dev Server", in: sub, action: #selector(control(_:)), value: ["stop", project.key], enabled: busy == nil && isRemoteUp && refreshError == nil)
-                item(project.ports.isEmpty ? "Restart Remote Process" : "Restart Dev Server", in: sub, action: #selector(control(_:)), value: ["restart", project.key], enabled: busy == nil && isRemoteUp && refreshError == nil)
+                item(project.ports.isEmpty ? "Restart Remote Process" : "Restart Remote Dev Server", in: sub, action: #selector(control(_:)), value: ["restart", project.key], enabled: busy == nil && isRemoteUp && refreshError == nil)
                 item("Remote work preserves uncommitted Mini files", in: sub)
             } else {
                 if project.ports.isEmpty {
@@ -419,7 +437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if project.webPort > 0 && !project.isIdeaDesk && !project.isDocsPortal {
             if role == .client {
                 let isRemoteUp = status.state == .on || status.state == .partial
-                if isRemoteUp && !status.listening.isEmpty && status.listening.contains(project.webPort) {
+                if refreshError == nil && isRemoteUp && status.listening.contains(project.webPort) {
                     openItems.append(("Open localhost:\(project.webPort) in Browser", #selector(openWeb(_:)), project.webPort))
                 }
             } else if status.listening.contains(project.webPort) {
@@ -453,7 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func appendGitAndQuality(status: ProjectStatus, to sub: NSMenu) {
         let project = status.project
         sub.addItem(.separator())
-        item(role == .client ? "Air Checkout Git · Remote Quality" : "Git & Quality", in: sub)
+        item(role == .client ? "Mac Mini Git & Quality" : "Git & Quality", in: sub)
         if let git = status.git {
             item("Branch: \(git.branch)", in: sub)
             if git.isClean {
@@ -541,7 +559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func appendClientInfrastructure(to menu: NSMenu) {
-        item("Host: Mac Mini (SSH alias macmini)", in: menu)
+        item(remoteStatus.hostReachable == true ? "Mac Mini · Status available over SSH" : "Mac Mini · Status unavailable over SSH", in: menu)
 
         // Remote Infrastructure / Dev Tunnel
         let tunnel = NSMenuItem(title: remoteStatus.devTunnelActive ? "Dev Tunnel · Connected (PID \(remoteStatus.devTunnelPID ?? 0))" : "Dev Tunnel · Inactive", action: nil, keyEquivalent: "")
@@ -549,7 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [remoteStatus.devTunnelActive ? .systemGreen : .secondaryLabelColor]))
         let tunnelSub = NSMenu()
         tunnelSub.autoenablesItems = false
-        item(remoteStatus.devTunnelActive ? "Forwards dev ports (5173-5182, 3001-3007) to Mac Mini" : "SSH dev port tunnel is closed", in: tunnelSub)
+        item(remoteStatus.devTunnelActive ? "Loopback forwarding through macmini-tunnel" : "Dev tunnel listeners unavailable", in: tunnelSub)
         tunnelSub.addItem(.separator())
         if remoteStatus.devTunnelActive {
             item("Disconnect Dev Tunnel", in: tunnelSub, action: #selector(control(_:)), value: ["tunnel", "down"], enabled: busy == nil)
@@ -616,7 +634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             break
         }
         let controller = ProjectSettingsController(
-            root: root, appRoot: appRoot, statuses: statuses, entries: registryEntries, prefs: prefs,
+            root: root, appRoot: appRoot, statuses: statuses, entries: registryEntries, prefs: prefs, role: role,
             onSaved: { [weak self] in self?.settingsDidSave() },
             onSaving: { [weak self] saving in self?.registrySaving = saving },
             onClosed: { [weak self] in
@@ -720,8 +738,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let modeItem = NSMenuItem(title: "Role: \(role == .client ? "Client (MacBook Air)" : "Host (Mac Mini)")", action: nil, keyEquivalent: "")
         let modeSub = NSMenu()
         modeSub.autoenablesItems = false
-        item("Client Mode (MacBook Air / Remote)", in: modeSub, action: #selector(selectRole(_:)), value: "client", enabled: role != .client)
-        item("Host Mode (Mac Mini / Local Dev)", in: modeSub, action: #selector(selectRole(_:)), value: "host", enabled: role != .host)
+        let canSwitchRoles = busy == nil && settingsController == nil && !registrySaving
+        item("Client Mode (MacBook Air / Remote)", in: modeSub, action: #selector(selectRole(_:)), value: "client", enabled: canSwitchRoles && role != .client)
+        item("Host Mode (Mac Mini / Local Dev)", in: modeSub, action: #selector(selectRole(_:)), value: "host", enabled: canSwitchRoles && role != .host)
         modeItem.submenu = modeSub
         menu.addItem(modeItem)
         item(MemoryUsage.label, in: menu)
@@ -825,12 +844,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func selectRole(_ sender: NSMenuItem) {
-        guard let newRoleStr = sender.representedObject as? String,
-              let newRole = MachineRole(rawValue: newRoleStr) else { return }
+        guard busy == nil, settingsController == nil, !registrySaving,
+              let newRoleStr = sender.representedObject as? String,
+              let newRole = MachineRole(rawValue: newRoleStr), newRole != role else { return }
         self.role = newRole
+        roleRevision += 1
+        miniRuntime = nil
+        remoteStatus = RemoteStatus()
+        gitMap = [:]
+        statuses = []
         Controller.saveRole(newRole, appRoot: appRoot)
         updateStatusItemAppearance()
-        refresh()
+        refresh(forceGit: true)
         rebuildMenu()
     }
 
@@ -909,6 +934,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if statuses.contains(where: { $0.project.key == target && !$0.project.launcherManaged }) && action != "quick" && action != "deploy" { return }
         }
 
+        if role == .client, action == "stop" || action == "restart" {
+            guard refreshError == nil,
+                  let args = Controller.remoteDevControl(action: action, key: target, projects: statuses.map(\.project)) else { return }
+            let verb = action == "stop" ? "Stopping" : "Restarting"
+            runAction(message: "\(verb) remote dev servers for \(target)…") {
+                try Controller.executeCommand(root: self.root, executable: "/usr/bin/ssh", arguments: args, log: self.actionLog)
+            }
+            return
+        }
+
         let execution: (script: String, args: [String], busyMsg: String)
         if role == .client {
             switch action {
@@ -916,11 +951,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let name = target == "all" ? "all projects" : target
                 guard let request = Controller.remoteWorkAction(action: "start", key: target, projects: statuses.map(\.project)) else { return }
                 execution = (request.script, request.arguments, "Starting remote work for \(name)…")
-            case "stop":
-                let name = target == "all" ? "all sessions" : target
-                execution = ("project-remote.sh", ["work", "stop", target], "Stopping \(name)…")
-            case "restart":
-                execution = ("project-remote.sh", ["restart", target], "Restarting dev server for \(target)…")
             case "quick":
                 execution = ("project-remote.sh", ["quick", target], "Running remote quick check for \(target) on Mac Mini…")
             case "deploy":

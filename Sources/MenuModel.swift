@@ -78,12 +78,12 @@ enum MenuModel {
         return .projects
     }
 
-    // In use means not stopped. Only active development projects count; hidden ones leave both numbers.
+    // Only confirmed running or partial development projects count as active.
     static func counter(_ statuses: [ProjectStatus], prefs: MenuPreferences) -> (inUse: Int, total: Int, hidden: Int) {
         let projects = statuses.filter { group(of: $0.project) == .projects && $0.project.launcherManaged && !$0.project.isService }
         let hidden = projects.filter { prefs.hidden.contains($0.project.key) }.count
         let visible = projects.filter { !prefs.hidden.contains($0.project.key) }
-        return (visible.filter { $0.state != .off }.count, visible.count, hidden)
+        return (visible.filter { $0.state == .on || $0.state == .partial }.count, visible.count, hidden)
     }
 
     static func remoteStartEnabled(busy: Bool, refreshFailed: Bool) -> Bool {
@@ -103,10 +103,14 @@ enum MenuModel {
             return ""
         }
         guard role == .client else { return status.state.label }
+        if status.state == .unavailable { return status.state.label }
         if !status.project.launcherManaged { return status.state.label }
         if status.project.ports.isEmpty { return status.state == .on ? "Running on Mac Mini" : "Stopped" }
         if status.state == .on { return "Running & Tunneled" }
-        if status.state == .partial { return "Remote Running" }
+        if status.state == .partial {
+            if status.miniListening?.count == status.project.ports.count { return "Mini Running · Tunnel Partial" }
+            return "Partial on Mac Mini"
+        }
         return "Stopped"
     }
 

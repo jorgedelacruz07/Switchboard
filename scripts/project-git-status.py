@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -224,7 +225,15 @@ def main():
     args = parser.parse_args()
 
     root = args.root.expanduser().resolve()
-    status = inspect_workspace(root)
+    # Host and client both use this helper on the Mini. Skip an overlapping
+    # scan instead of starting a second worker pool or waiting behind it.
+    with Path(__file__).resolve().open("rb") as helper:
+        try:
+            fcntl.flock(helper, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Git refresh already in progress.")
+            raise SystemExit(75)
+        status = inspect_workspace(root)
     print(json.dumps(status))
 
 
