@@ -86,8 +86,8 @@ enum MenuModel {
         return (visible.filter { $0.state == .on || $0.state == .partial }.count, visible.count, hidden)
     }
 
-    static func remoteStartEnabled(busy: Bool, refreshFailed: Bool) -> Bool {
-        !busy && !refreshFailed
+    static func remoteStartEnabled(busy: Bool, refreshFailed: Bool, miniAvailable: Bool) -> Bool {
+        !busy && !refreshFailed && miniAvailable
     }
 
     static func stateLabel(_ status: ProjectStatus, role: MachineRole) -> String {
@@ -108,7 +108,9 @@ enum MenuModel {
         if status.project.ports.isEmpty { return status.state == .on ? "Running on Mac Mini" : "Stopped" }
         if status.state == .on { return "Running & Tunneled" }
         if status.state == .partial {
-            if status.miniListening?.count == status.project.ports.count { return "Mini Running · Tunnel Partial" }
+            if status.miniListening?.count == status.project.ports.count {
+                return status.listening.isEmpty ? "Mini Running · Tunnel Unavailable" : "Mini Running · Tunnel Partial"
+            }
             return "Partial on Mac Mini"
         }
         return "Stopped"

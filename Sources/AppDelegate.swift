@@ -8,12 +8,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let aiRefreshQueue = DispatchQueue(label: "projects.menu.ai-refresh", qos: .utility)
     // One Git helper at a time; the helper bounds its own per-repo concurrency.
     private static let gitRefreshQueue = DispatchQueue(label: "projects.menu.git-refresh", qos: .utility)
+    private let snapshotQueue = DispatchQueue(label: "projects.menu.snapshot", qos: .utility)
+    private var hostCatalog = HostCatalogCache()
 
     let root: URL
     let appRoot: URL
     var role: MachineRole
     var remoteStatus = RemoteStatus()
     var miniRuntime: MiniRuntime?
+    var miniCatalog: MiniCatalog?
+    var miniStatusError: String?
     var roleRevision = 0
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let worker = DispatchQueue(label: "projects.menu.actions", qos: .utility)
@@ -25,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var refreshError: String?
     var refreshing = false
     var refreshPending = false
+    var catalogRefreshPending = false
     var tracking = false
     var timer: Timer?
     var gitTimer: Timer?
@@ -170,10 +175,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func refresh(forceGit: Bool = false) {
+    var currentMiniRuntime: MiniRuntime? {
+        miniRuntime.flatMap { Date().timeIntervalSince($0.checkedAt) < RefreshPolicy.gitRefreshInterval + 60 ? $0 : nil }
+    }
+
+    var canControlMini: Bool {
+        MenuModel.remoteStartEnabled(busy: busy != nil, refreshFailed: refreshError != nil, miniAvailable: currentMiniRuntime != nil)
+    }
+
+    func refresh(forceGit: Bool = false, forceCatalog: Bool = false) {
         if forceGit { refreshGit(force: true) }
         guard !refreshing else {
             refreshPending = true
+            catalogRefreshPending = catalogRefreshPending || forceCatalog
             return
         }
         refreshing = true
@@ -181,19 +195,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let root = self.root
         let currentRole = self.role
         let revision = roleRevision
-        let mini = miniRuntime.flatMap { Date().timeIntervalSince($0.checkedAt) < RefreshPolicy.gitRefreshInterval + 60 ? $0 : nil }
+        let mini = currentMiniRuntime
+        let remoteProjects = miniCatalog?.projects ?? []
         let cachedGit = self.gitMap
-        DispatchQueue.global(qos: .utility).async {
-            // The cached Git map keeps this per-minute tick free of Git subprocesses.
-            let result = Result { try Controller.snapshot(root: root, role: currentRole, gitMap: cachedGit, miniRuntime: mini) }
+        snapshotQueue.async {
+            let result = Result {
+                let projects = currentRole == .client ? remoteProjects : try self.hostCatalog.read(root: root, force: forceCatalog)
+                return try Controller.snapshot(root: root, role: currentRole, gitMap: cachedGit, miniRuntime: mini, projects: projects)
+            }
             // A missing or malformed registry yields no entries: the menu renders without links.
             let entries = Registry.entries(root: root)
             let portal = Controller.portalURL(root: root)
             DispatchQueue.main.async {
                 self.refreshing = false
                 let pending = self.refreshPending
+                let reloadCatalog = self.catalogRefreshPending
                 self.refreshPending = false
-                defer { if pending { self.refresh() } }
+                self.catalogRefreshPending = false
+                defer { if pending { self.refresh(forceCatalog: reloadCatalog) } }
                 guard self.roleRevision == revision else {
                     return
                 }
@@ -226,17 +245,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let currentAppRoot = self.appRoot
         let currentRole = self.role
         let revision = roleRevision
+        let catalog = miniCatalog
         Self.gitRefreshQueue.async {
             let loginReport = self.loginService.diagnostic()
+            var mayReadGit = true
             if currentRole == .client {
-                let mini = Controller.miniRuntime(root: root)
+                let result = Result { try Controller.miniRuntime(root: root, cachedCatalog: catalog) }
+                if case .failure = result { mayReadGit = false }
                 DispatchQueue.main.async {
                     guard self.roleRevision == revision else { return }
-                    self.miniRuntime = mini
+                    switch result {
+                    case .success(let mini):
+                        self.miniRuntime = mini
+                        self.miniCatalog = mini.catalog
+                        self.miniStatusError = nil
+                    case .failure(let error):
+                        self.miniRuntime = nil
+                        self.miniStatusError = error.localizedDescription
+                    }
                     self.refresh()
                 }
             }
-            let map = Controller.workspaceGitStatuses(root: root, appRoot: currentAppRoot, role: currentRole)
+            let map = mayReadGit ? Controller.workspaceGitStatuses(root: root, appRoot: currentAppRoot, role: currentRole) : [:]
             DispatchQueue.main.async {
                 self.gitRefreshing = false
                 let pending = self.gitRefreshPending
@@ -259,8 +289,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let gitNote = dirtyProjects.isEmpty ? "" : " · \(dirtyProjects.count) pending git"
         let summary = "Switchboard · \(count.inUse) of \(count.total) projects active\(hiddenNote)\(gitNote)"
         if role == .client {
-            statusItem.button?.title = busy != nil ? " ⏳" : (refreshError != nil ? " !" : " ⚡ \(count.inUse)/\(count.total)")
-            statusItem.button?.toolTip = busy ?? "\(summary) · Tunnel: \(remoteStatus.devTunnelActive ? "Active" : "Off")"
+            let miniAvailable = remoteStatus.hostReachable == true
+            statusItem.button?.title = busy != nil ? " ⏳" : (refreshError != nil || !miniAvailable ? " !" : " ⚡ \(count.inUse)/\(count.total)")
+            statusItem.button?.toolTip = busy ?? (miniAvailable ? "\(summary) · Tunnel: \(remoteStatus.devTunnelActive ? "Active" : "Off")" : "Switchboard · Mini status unavailable")
         } else {
             statusItem.button?.title = busy != nil ? " ⏳" : (refreshError != nil ? " !" : " \(count.inUse)/\(count.total)")
             statusItem.button?.toolTip = busy ?? summary
@@ -301,7 +332,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func appendProjectsGroup(to menu: NSMenu) {
         let count = MenuModel.counter(statuses, prefs: prefs)
-        item("Projects · \(count.inUse) of \(count.total) active", in: menu)
+        let title = role == .client && remoteStatus.hostReachable != true ? "Projects · Mini status unavailable" : "Projects · \(count.inUse) of \(count.total) active"
+        item(title, in: menu)
         if let busy {
             item(busy, in: menu)
         } else if refreshError != nil {
@@ -394,6 +426,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return sub
         }
 
+        if role == .client {
+            item("Open Mini Project in Cursor", in: sub, action: #selector(openRemoteProject(_:)), value: project.key, enabled: busy == nil)
+        }
         if project.launcherManaged {
             if role == .client {
                 let isRemoteUp = status.state == .on || status.state == .partial
@@ -404,10 +439,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 sub.addItem(.separator())
 
                 item("Actions", in: sub)
-                item("Start Remote Work", in: sub, action: #selector(control(_:)), value: ["start", project.key], enabled: MenuModel.remoteStartEnabled(busy: busy != nil, refreshFailed: refreshError != nil))
-                item(project.ports.isEmpty ? "Stop Remote Process" : "Stop Remote Dev Server", in: sub, action: #selector(control(_:)), value: ["stop", project.key], enabled: busy == nil && isRemoteUp && refreshError == nil)
-                item(project.ports.isEmpty ? "Restart Remote Process" : "Restart Remote Dev Server", in: sub, action: #selector(control(_:)), value: ["restart", project.key], enabled: busy == nil && isRemoteUp && refreshError == nil)
-                item("Remote work preserves uncommitted Mini files", in: sub)
+                item("Start Remote Work", in: sub, action: #selector(control(_:)), value: ["start", project.key], enabled: canControlMini)
+                item(project.ports.isEmpty ? "Stop Remote Process" : "Stop Remote Dev Server", in: sub, action: #selector(control(_:)), value: ["stop", project.key], enabled: canControlMini && isRemoteUp)
+                item(project.ports.isEmpty ? "Restart Remote Process" : "Restart Remote Dev Server", in: sub, action: #selector(control(_:)), value: ["restart", project.key], enabled: canControlMini && isRemoteUp)
             } else {
                 if project.ports.isEmpty {
                     item(status.state == .on ? "Background process active" : "Background process stopped", in: sub)
@@ -438,7 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if role == .client {
                 let isRemoteUp = status.state == .on || status.state == .partial
                 if refreshError == nil && isRemoteUp && status.listening.contains(project.webPort) {
-                    openItems.append(("Open localhost:\(project.webPort) in Browser", #selector(openWeb(_:)), project.webPort))
+                    openItems.append(("Open Dev Preview · localhost:\(project.webPort)", #selector(openWeb(_:)), project.webPort))
                 }
             } else if status.listening.contains(project.webPort) {
                 openItems.append(("Open localhost:\(project.webPort) in Browser", #selector(openWeb(_:)), project.webPort))
@@ -448,9 +482,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for link in links {
             openItems.append((link.title, #selector(openService(_:)), link.url.absoluteString))
         }
-        if role == .client {
-            openItems.append(("Open Mini Project in Cursor", #selector(openRemoteProject(_:)), project.key))
-        } else {
+        if role == .host {
             openItems.append(("Reveal in Finder", #selector(revealInFinder(_:)), project.key))
         }
         if project.launcherManaged && role == .host {
@@ -475,7 +507,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let git = status.git {
             item("Branch: \(git.branch)", in: sub)
             if git.isClean {
-                item("✔ Working tree clean & in sync with origin", in: sub)
+                item("✔ Working tree clean", in: sub)
             } else {
                 if git.dirty > 0 { item("● \(git.dirty) uncommitted change(s)", in: sub) }
                 if git.ahead > 0 { item("● \(git.ahead) commit(s) ahead (unpushed)", in: sub) }
@@ -495,8 +527,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if project.launcherManaged && !project.ports.isEmpty {
             if role == .client {
-                item("Run Remote Quick Check (macmini-quick)", in: sub, action: #selector(control(_:)), value: ["quick", project.key], enabled: busy == nil && refreshError == nil)
-                item("Run Remote Deploy (macmini-deploy)", in: sub, action: #selector(control(_:)), value: ["deploy", project.key], enabled: busy == nil && refreshError == nil)
+                item("Run Remote Quick Check (macmini-quick)", in: sub, action: #selector(control(_:)), value: ["quick", project.key], enabled: canControlMini)
+                item("Run Remote Deploy (macmini-deploy)", in: sub, action: #selector(control(_:)), value: ["deploy", project.key], enabled: canControlMini)
             } else {
                 item("Run Quick Check (npm run quick)", in: sub, action: #selector(control(_:)), value: ["quick", project.key], enabled: busy == nil && refreshError == nil)
                 item("Run Deploy (npm run deploy)", in: sub, action: #selector(control(_:)), value: ["deploy", project.key], enabled: busy == nil && refreshError == nil)
@@ -511,9 +543,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let title: String
         if role == .client {
             title = dirtyProjects.isEmpty ? "Session Actions" : "Session Actions (\(dirtyProjects.count) uncommitted/unpushed)"
-            item("Stop All Remote Dev Servers", in: actions, action: #selector(control(_:)), value: ["stop", "all"], enabled: busy == nil && !statuses.isEmpty && refreshError == nil)
+            let hasActiveProjects = statuses.contains { $0.project.launcherManaged && ($0.state == .on || $0.state == .partial) }
+            item("Stop All Remote Dev Servers", in: actions, action: #selector(control(_:)), value: ["stop", "all"], enabled: canControlMini && hasActiveProjects)
             actions.addItem(.separator())
-            item("Start All Projects (Heavy · launches all on Mini)", in: actions, action: #selector(control(_:)), value: ["start", "all"], enabled: busy == nil && !statuses.isEmpty && refreshError == nil)
+            item("Start All Projects (Heavy · launches all on Mini)", in: actions, action: #selector(control(_:)), value: ["start", "all"], enabled: canControlMini && statuses.contains(where: { $0.project.launcherManaged }))
             actions.addItem(.separator())
             item("View Last Result…", in: actions, action: #selector(showLastResult))
             item("Refresh Status Now", in: actions, action: #selector(refreshNow))
@@ -560,6 +593,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func appendClientInfrastructure(to menu: NSMenu) {
         item(remoteStatus.hostReachable == true ? "Mac Mini · Status available over SSH" : "Mac Mini · Status unavailable over SSH", in: menu)
+        if let miniStatusError { item(miniStatusError, in: menu) }
 
         // Remote Infrastructure / Dev Tunnel
         let tunnel = NSMenuItem(title: remoteStatus.devTunnelActive ? "Dev Tunnel · Connected (PID \(remoteStatus.devTunnelPID ?? 0))" : "Dev Tunnel · Inactive", action: nil, keyEquivalent: "")
@@ -572,10 +606,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if remoteStatus.devTunnelActive {
             item("Disconnect Dev Tunnel", in: tunnelSub, action: #selector(control(_:)), value: ["tunnel", "down"], enabled: busy == nil)
             item("Reconnect Dev Tunnel", in: tunnelSub, action: #selector(control(_:)), value: ["tunnel", "reset"], enabled: busy == nil)
-            item("Reset & Free Ports", in: tunnelSub, action: #selector(control(_:)), value: ["tunnel", "reset-force"], enabled: busy == nil)
         } else {
             item("Connect Dev Tunnel", in: tunnelSub, action: #selector(control(_:)), value: ["tunnel", "up"], enabled: busy == nil)
-            item("Force Connect (Free Local Ports)", in: tunnelSub, action: #selector(control(_:)), value: ["tunnel", "force"], enabled: busy == nil)
         }
         tunnel.submenu = tunnelSub
         menu.addItem(tunnel)
@@ -850,6 +882,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.role = newRole
         roleRevision += 1
         miniRuntime = nil
+        miniCatalog = nil
+        miniStatusError = nil
         remoteStatus = RemoteStatus()
         gitMap = [:]
         statuses = []
@@ -864,10 +898,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(url)
     }
 
-    @objc func refreshNow() { refresh(forceGit: true) }
+    @objc func refreshNow() { refresh(forceGit: true, forceCatalog: true) }
     @objc func openWeb(_ sender: NSMenuItem) {
-        guard let port = sender.representedObject as? Int, let url = Project(key: "", directory: "", ports: [], webPort: port).webURL else { return }
-        NSWorkspace.shared.open(url)
+        guard let port = sender.representedObject as? Int, (1...65535).contains(port),
+              let url = URL(string: "http://localhost:\(port)") else { return }
+        guard role == .client else {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        guard canControlMini, statuses.contains(where: { $0.project.launcherManaged && $0.project.webPort == port && $0.listening.contains(port) }) else { return }
+        runAction(message: "Checking Dev Preview…", openAfter: url, refreshAfter: false) {
+            let result = try Controller.command("/usr/bin/curl", ["--noproxy", "*", "--fail", "--silent", "--max-time", "4", "-o", "/dev/null", url.absoluteString], root: self.root, timeout: 5)
+            guard result.status == 0 else {
+                throw NSError(domain: "Switchboard", code: 14, userInfo: [NSLocalizedDescriptionKey: "Dev Preview is unavailable on localhost:\(port). Check the Mini dev server and the Air’s dev tunnel."])
+            }
+            return 0
+        }
     }
 
     @objc func openLog(_ sender: NSMenuItem) {
@@ -919,7 +965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard role == .client, busy == nil,
               let key = sender.representedObject as? String,
               let project = statuses.first(where: { $0.project.key == key })?.project else { return }
-        runAction(message: "Opening Mini project in Cursor…") {
+        runAction(message: "Opening Mini project in Cursor…", refreshAfter: false) {
             try Controller.openRemoteProject(root: self.root, project: project, log: self.actionLog)
         }
     }
@@ -928,6 +974,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard busy == nil, let value = sender.representedObject as? [String], value.count >= 2 else { return }
         let action = value[0]
         let target = value[1]
+        let projects: [Project]
+        if role == .client, ["start", "stop", "restart", "quick", "deploy"].contains(action) {
+            guard canControlMini, let mini = currentMiniRuntime,
+                  target == "all" || mini.catalog.projects.contains(where: { $0.key == target && $0.launcherManaged }) else { return }
+            projects = mini.catalog.projects
+        } else {
+            projects = statuses.map(\.project)
+        }
         // Registry services must never reach work/sync with a synthetic registry key.
         let multiRepoActions = ["repos-check", "repos-push", "repos-sync"]
         if !multiRepoActions.contains(action) && target != "all" {
@@ -935,8 +989,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if role == .client, action == "stop" || action == "restart" {
-            guard refreshError == nil,
-                  let args = Controller.remoteDevControl(action: action, key: target, projects: statuses.map(\.project)) else { return }
+            guard let args = Controller.remoteDevControl(action: action, key: target, projects: projects) else { return }
             let verb = action == "stop" ? "Stopping" : "Restarting"
             runAction(message: "\(verb) remote dev servers for \(target)…") {
                 try Controller.executeCommand(root: self.root, executable: "/usr/bin/ssh", arguments: args, log: self.actionLog)
@@ -949,7 +1002,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             switch action {
             case "start":
                 let name = target == "all" ? "all projects" : target
-                guard let request = Controller.remoteWorkAction(action: "start", key: target, projects: statuses.map(\.project)) else { return }
+                guard let request = Controller.remoteWorkAction(action: "start", key: target, projects: projects) else { return }
                 execution = (request.script, request.arguments, "Starting remote work for \(name)…")
             case "quick":
                 execution = ("project-remote.sh", ["quick", target], "Running remote quick check for \(target) on Mac Mini…")
@@ -959,21 +1012,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let verb: String
                 let args: [String]
                 switch target {
-                case "force":
-                    verb = "Force connecting"
-                    args = ["tunnel", "force"]
                 case "reset":
                     verb = "Reconnecting"
                     args = ["tunnel", "reset"]
-                case "reset-force":
-                    verb = "Resetting and freeing ports for"
-                    args = ["tunnel", "reset", "--force"]
                 case "down":
                     verb = "Disconnecting"
                     args = ["tunnel", "down"]
-                default:
+                case "up":
                     verb = "Connecting"
                     args = ["tunnel", "up"]
+                default:
+                    return
                 }
                 execution = ("project-remote.sh", args, "\(verb) dev tunnel…")
             case "docker-remote":
@@ -998,7 +1047,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case "repos-sync":
                 execution = ("update-master-repos.sh", ["sync"], "Synchronizing (commit + pull + push) all repositories…")
             default:
-                guard let args = Controller.arguments(action: action, key: target, projects: statuses.map(\.project)) else { return }
+                guard let args = Controller.arguments(action: action, key: target, projects: projects) else { return }
                 let verb = ["start": "Starting", "stop": "Stopping", "restart": "Restarting"][action] ?? "Processing"
                 let name = target == "all" ? "all projects" : target
                 execution = ("project-dev.sh", args, "\(verb) \(name)…")
@@ -1010,7 +1059,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func runAction(message: String, openAfter: URL? = nil, operation: @escaping () throws -> Int32) {
+    func runAction(message: String, openAfter: URL? = nil, refreshAfter: Bool = true, operation: @escaping () throws -> Int32) {
         busy = message
         statusItem.button?.title = " ⏳"
         rebuildMenu()
@@ -1030,7 +1079,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     failureDetail = error.localizedDescription
                     failure = true
                 }
-                self.refresh(forceGit: true)
+                if refreshAfter { self.refresh(forceGit: true) }
+                else { self.updateStatusTitle() }
                 self.rebuildMenu()
                 if let detail = failureDetail { self.showText("Action failed", detail) }
                 else if failure { self.showLastResult() }

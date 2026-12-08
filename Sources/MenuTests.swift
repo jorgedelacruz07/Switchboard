@@ -396,7 +396,7 @@ private func modelSelfTest(check: (@autoclosure () -> Bool, String) throws -> Vo
     try check(MenuModel.stateLabel(status("a", .on, sync: true), role: .client) == "Running & Tunneled", "Client synced and running")
     try check(MenuModel.stateLabel(status("resume", .on, port: 0), role: .client) == "Running on Mac Mini", "Portless task state is not described as tunneled")
     try check(MenuModel.stateLabel(status("a", .off, sync: true), role: .client) == "Stopped", "Legacy sync does not imply a running server")
-    try check(MenuModel.stateLabel(status("a", .partial), role: .client) == "Remote Running", "Client partial")
+    try check(MenuModel.stateLabel(status("a", .partial), role: .client) == "Partial on Mac Mini", "Partial Mini runtime is visible")
     try check(MenuModel.stateLabel(status("a", .off), role: .client) == "Stopped", "Client stopped")
     try check(MenuModel.stateLabel(status("a", .on, managed: false), role: .client) == "Running", "Client unmanaged uses the state label")
     try check(MenuModel.stateLabel(status("a", .archived, archived: true), role: .client) == "Archived", "Client archived")
@@ -516,9 +516,10 @@ private func settingsSelfTest(check: (@autoclosure () -> Bool, String) throws ->
     // Client controls depend on action availability, never the legacy baton owner.
     let miniBaton = WorkspaceHandoffStatus(version: 1, owner: .host, phase: "ready", target: nil,
         updatedAt: nil, blockers: [], initialOwner: nil, localRole: .client, localOwnsWorkspace: false)
-    try check(!miniBaton.canHandOff && MenuModel.remoteStartEnabled(busy: false, refreshFailed: false), "Mini-owned baton still permits remote start")
-    try check(!MenuModel.remoteStartEnabled(busy: true, refreshFailed: false), "Busy client cannot start")
-    try check(!MenuModel.remoteStartEnabled(busy: false, refreshFailed: true), "Failed catalog cannot start")
+    try check(!miniBaton.canHandOff && MenuModel.remoteStartEnabled(busy: false, refreshFailed: false, miniAvailable: true), "Mini-owned baton still permits remote start")
+    try check(!MenuModel.remoteStartEnabled(busy: true, refreshFailed: false, miniAvailable: true), "Busy client cannot start")
+    try check(!MenuModel.remoteStartEnabled(busy: false, refreshFailed: true, miniAvailable: true), "Failed local refresh cannot start")
+    try check(!MenuModel.remoteStartEnabled(busy: false, refreshFailed: false, miniAvailable: false), "Unavailable Mini catalog cannot start")
     let remoteProject = Project(key: "fintracking", directory: "FinTrackingApp", ports: [5174], webPort: 5174)
     let start = Controller.remoteWorkAction(action: "start", key: remoteProject.key, projects: [remoteProject])
     try check(start?.script == "project-remote.sh" && start?.arguments == ["work", "fintracking"], "Client delegates to existing work alias without sync")

@@ -151,10 +151,11 @@ do {
         if CommandLine.arguments.contains("--client") { role = .client }
         else if CommandLine.arguments.contains("--host") { role = .host }
         else { role = Controller.detectRole(root: root, appRoot: appRootURL) }
-        // --no-git mirrors the app's one-minute tick, which reuses its cached Git map.
+        // --no-git skips Git in the one-shot diagnostic.
         let gitMap: [String: ProjectGitStatus]? = CommandLine.arguments.contains("--no-git") ? [:] : nil
-        let mini = role == .client ? Controller.miniRuntime(root: root) : nil
-        let (values, _) = try Controller.snapshot(root: root, appRoot: appRootURL, role: role, gitMap: gitMap, miniRuntime: mini)
+        let mini = role == .client ? try Controller.miniRuntime(root: root) : nil
+        let projects = try mini?.catalog.projects ?? Controller.catalog(root: root)
+        let (values, _) = try Controller.snapshot(root: root, appRoot: appRootURL, role: role, gitMap: gitMap, miniRuntime: mini, projects: projects)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         print(String(decoding: try encoder.encode(values), as: UTF8.self)); exit(0)
     }

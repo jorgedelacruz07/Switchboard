@@ -25,6 +25,65 @@ func refreshSelfTest() throws {
     try check(applied.first?.git?.dirty == 2, "Git map keyed by registry id applies")
     try check(Controller.applying([:], to: applied).first?.git == nil, "An empty map clears stale Git data")
 
+    let packet = """
+    switchboard-mini-v2
+    stamp 1:2:3.01:4.01:5
+    n[::1]:3001
+    n127.0.0.1:5173
+    n192.0.2.10:5174
+    kworker
+    switchboard-catalog
+    demo\tMini Demo\t3001\t5173
+    worker\tWorker\t\t
+    """
+    let mini = try MiniRuntime(result: CommandResult(status: 0, output: packet), cachedCatalog: nil)
+    let demo = mini.catalog.projects[0]
+    try check(demo.directory == "Mini Demo" && mini.ports == [3001, 5173], "Mini catalog and loopback listener evidence")
+    let marker = "\nswitchboard-catalog\n"
+    let cachedResponse = packet.components(separatedBy: marker)[0] + marker
+    let cached = try MiniRuntime(result: CommandResult(status: 0, output: cachedResponse), cachedCatalog: mini.catalog)
+    try check(cached.catalog.projects.first?.directory == "Mini Demo", "Unchanged Mini launcher reuses its cached catalog")
+    let wrongStamp = cachedResponse.replacingOccurrences(of: "3.01", with: "3.02")
+    try check((try? MiniRuntime(result: CommandResult(status: 0, output: wrongStamp), cachedCatalog: mini.catalog)) == nil, "Subsecond launcher change invalidates cache")
+    try check((try? MiniRuntime(result: CommandResult(status: 255, output: packet), cachedCatalog: mini.catalog)) == nil, "Failed SSH status cannot use the last catalog as live evidence")
+    try check(Controller.clientState(project: demo, mini: nil, forwarded: [3001, 5173]).state == .unavailable, "Offline Mini cannot look stopped or ready")
+    try check(Controller.clientState(project: mini.catalog.projects[1], mini: mini, forwarded: []).state == .on, "Portless Mini task follows live PID")
+
+    let processes = """
+      40 /usr/bin/ssh /usr/bin/ssh -N macmini-tunnel
+      50 /bin/bash /bin/bash ssh -N macmini-tunnel
+      60 /usr/bin/ssh /usr/bin/ssh -N another-host
+    """
+    let listeners = "p40\ncssh\nn127.0.0.1:5173\nn*:3001\np50\ncbash\nn127.0.0.1:3001\np60\ncssh\nn127.0.0.1:3001\n"
+    try check(ClientTunnels.sshListenerPIDs(listeners) == [40, 60], "Only SSH listener processes are inspected")
+    let tunnel = ClientTunnels(processes: processes, listeners: listeners)
+    let partial = Controller.clientState(project: demo, mini: mini, forwarded: tunnel.devPorts)
+    try check(tunnel.devPorts == [5173] && tunnel.status.devTunnelPID == 40, "Foreign and wildcard ports are excluded from the Air tunnel")
+    try check(partial.state == .partial && partial.listening == [5173] && MenuModel.stateLabel(partial, role: .client) == "Mini Running · Tunnel Partial", "A forwarded frontend with missing API keeps the partial state")
+    let noTunnel = Controller.clientState(project: demo, mini: mini, forwarded: [])
+    try check(MenuModel.stateLabel(noTunnel, role: .client) == "Mini Running · Tunnel Unavailable", "Healthy Mini has distinct missing tunnel state")
+    try check(Controller.clientState(project: demo, mini: mini, forwarded: [3001, 5173]).state == .on, "Full Mini and Air listeners are ready")
+
+    let workspace = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspace) }
+    let launcher = workspace.appendingPathComponent("project-dev.sh")
+    func writeLauncher(_ directory: String) throws {
+        try "printf 'run\\n' >> calls\nprintf 'demo\\t\(directory)\\t\\t5173\\n'\n".write(to: launcher, atomically: true, encoding: .utf8)
+    }
+    var hostCatalog = HostCatalogCache()
+    try writeLauncher("Original")
+    let original = try hostCatalog.read(root: workspace)
+    let reused = try hostCatalog.read(root: workspace)
+    let callsFile = workspace.appendingPathComponent("calls")
+    let before = try String(contentsOf: callsFile, encoding: .utf8)
+    try check(original.first?.directory == "Original" && reused.first?.directory == "Original" && before == "run\n", "Unchanged Mini launcher is invoked once")
+    try writeLauncher("Modified")
+    let modified = try hostCatalog.read(root: workspace)
+    let forced = try hostCatalog.read(root: workspace, force: true)
+    let after = try String(contentsOf: callsFile, encoding: .utf8)
+    try check(modified.first?.directory == "Modified" && forced.first?.directory == "Modified" && after == "run\nrun\nrun\n", "Launcher replacement and explicit refresh reload the catalog")
+
     // Every spawned command is bounded.
     let root = FileManager.default.temporaryDirectory
     let started = Date()

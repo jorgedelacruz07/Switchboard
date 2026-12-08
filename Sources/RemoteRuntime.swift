@@ -2,21 +2,79 @@ import Foundation
 
 struct MiniRuntime {
     let checkedAt = Date()
+    let catalog: MiniCatalog
     let ports: Set<Int>
     let liveKeys: Set<String>
 
-    init?(result: CommandResult) {
-        guard result.status == 0 else { return nil }
-        let lines = result.output.split(separator: "\n")
-        guard lines.first == "switchboard-ports-v1" else { return nil }
-        ports = Controller.listeningPorts(result.output)
-        liveKeys = Set(lines.dropFirst().filter { $0.first == "k" }.map { String($0.dropFirst()) })
+    init(result: CommandResult, cachedCatalog: MiniCatalog?) throws {
+        guard result.status == 0 else {
+            let detail = result.status == 255 ? "Check the macmini SSH connection." : "Check the Mini's launcher catalog and TCP listeners."
+            throw Self.failure(detail)
+        }
+        let sections = result.output.components(separatedBy: "\nswitchboard-catalog\n")
+        let lines = sections[0].split(separator: "\n")
+        guard sections.count == 2, lines.first == "switchboard-mini-v2",
+              lines.count >= 2, lines[1].hasPrefix("stamp "), Self.validStamp(lines[1].dropFirst(6)) else {
+            throw Self.failure("The Mini returned an invalid status response.")
+        }
+        let stamp = String(lines[1].dropFirst(6))
+        if sections[1].isEmpty {
+            guard let cachedCatalog, cachedCatalog.stamp == stamp else {
+                throw Self.failure("The Mini returned no launcher catalog.")
+            }
+            catalog = cachedCatalog
+        } else {
+            catalog = MiniCatalog(stamp: stamp, projects: try Controller.parseCatalog(sections[1]))
+        }
+        ports = Set(lines.compactMap { Controller.tcpPort($0, loopbackOnly: true, allowWildcard: true) })
+        liveKeys = Set(lines.dropFirst(2).filter { $0.first == "k" }.map { String($0.dropFirst()) })
+    }
+
+    static func validStamp(_ stamp: Substring) -> Bool {
+        !stamp.isEmpty && stamp.utf8.count <= 100 && stamp.utf8.allSatisfy { (48...57).contains($0) || $0 == 58 || $0 == 46 }
+    }
+
+    private static func failure(_ detail: String) -> NSError {
+        NSError(domain: "Switchboard", code: 13, userInfo: [NSLocalizedDescriptionKey: detail])
+    }
+}
+
+struct MiniCatalog {
+    let stamp: String
+    let projects: [Project]
+}
+
+struct HostCatalogCache {
+    private var attributes: [FileAttributeKey: Any] = [:]
+    private var projects: [Project] = []
+
+    mutating func read(root: URL, force: Bool = false) throws -> [Project] {
+        let launcher = root.appendingPathComponent("project-dev.sh").resolvingSymlinksInPath()
+        let observed = try FileManager.default.attributesOfItem(atPath: launcher.path)
+        let keys: [FileAttributeKey] = [.systemNumber, .systemFileNumber, .modificationDate, .creationDate, .size]
+        if !force, !projects.isEmpty, keys.allSatisfy({ (observed[$0] as? NSObject) == (attributes[$0] as? NSObject) }) {
+            return projects
+        }
+        let updated = try Controller.catalog(root: root)
+        attributes = observed
+        projects = updated
+        return updated
     }
 }
 
 struct ClientTunnels {
     var status = RemoteStatus()
     var devPorts: Set<Int> = []
+
+    static func sshListenerPIDs(_ listeners: String) -> [Int] {
+        var pid: Int?
+        var pids: [Int] = []
+        for line in listeners.split(separator: "\n") {
+            if line.first == "p" { pid = Int(line.dropFirst()) }
+            if line == "cssh", let pid { pids.append(pid) }
+        }
+        return pids
+    }
 
     init(processes: String, listeners: String) {
         var devPIDs: Set<Int> = []
@@ -38,8 +96,7 @@ struct ClientTunnels {
         for line in listeners.split(separator: "\n") {
             if line.first == "p" {
                 pid = Int(line.dropFirst())
-            } else if let pid, line.hasPrefix("n127.0.0.1:") || line.hasPrefix("n[::1]:"),
-                      let suffix = line.split(separator: ":").last, let port = Int(suffix) {
+            } else if let pid, let port = Controller.tcpPort(line, loopbackOnly: true) {
                 if devPIDs.contains(pid) {
                     devPorts.insert(port)
                     status.devTunnelPID = min(pid, status.devTunnelPID ?? pid)
@@ -54,20 +111,27 @@ struct ClientTunnels {
 }
 
 extension Controller {
-    static let listenerArguments = ["-w", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpn"]
+    static let listenerArguments = ["-w", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]
 
     static func miniSSHArguments(_ script: String) -> [String] {
         ["-n", "-T", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "macmini", script]
     }
 
-    static func miniRuntime(root: URL) -> MiniRuntime? {
+    static func miniRuntime(root: URL, cachedCatalog: MiniCatalog? = nil) throws -> MiniRuntime {
         // The launcher can record a PID before its ports bind. A stale file alone
         // is insufficient, and a process started outside the launcher can still serve.
         let script = #"""
+        cd "$HOME/Projects" || exit 2
+        stamp=$(/usr/bin/stat -L -f '%d:%i:%Fm:%Fc:%z' ./project-dev.sh) || exit 2
+        catalog=
+        if [ "$stamp" != "$1" ]; then
+          catalog=$(ROOT="$PWD" NO_COLOR=1 /bin/bash ./project-dev.sh catalog) || exit 2
+          [ -n "$catalog" ] || exit 2
+        fi
         listeners=$(/usr/sbin/lsof -w -nP -a -iTCP -sTCP:LISTEN -Fn)
         result=$?
         if [ "$result" -ne 0 ] && { [ "$result" -ne 1 ] || [ -n "$listeners" ]; }; then exit "$result"; fi
-        printf 'switchboard-ports-v1\n%s\n' "$listeners"
+        printf 'switchboard-mini-v2\nstamp %s\n%s\n' "$stamp" "$listeners"
         for file in /tmp/project-dev-logs/*-dev.pid; do
           [ -f "$file" ] || continue
           IFS= read -r pid < "$file" || continue
@@ -76,10 +140,12 @@ extension Controller {
           key=${file##*/}
           printf 'k%s\n' "${key%-dev.pid}"
         done
+        printf 'switchboard-catalog\n'
+        if [ -n "$catalog" ]; then printf '%s\n' "$catalog"; fi
         """#
-        let invocation = "/bin/sh -c " + shellQuote(script)
-        guard let result = try? command("/usr/bin/ssh", miniSSHArguments(invocation), root: root, timeout: 10, includeStderr: false) else { return nil }
-        return MiniRuntime(result: result)
+        let invocation = "/bin/sh -c " + shellQuote(script) + " switchboard " + shellQuote(cachedCatalog?.stamp ?? "")
+        let result = try command("/usr/bin/ssh", miniSSHArguments(invocation), root: root, timeout: 10, includeStderr: false)
+        return try MiniRuntime(result: result, cachedCatalog: cachedCatalog)
     }
 
     static func clientState(project: Project, mini: MiniRuntime?, forwarded: Set<Int>, git: ProjectGitStatus? = nil) -> ProjectStatus {

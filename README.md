@@ -70,18 +70,25 @@ the menu; they are not invoked during status refresh or remote work. Source
 changes do not update installed binaries: build/install remains a separate,
 explicit operation on each device.
 
+The Air reads the Mini launcher catalog and listener state over the `macmini`
+SSH connection. The last Mini catalog stays visible for the app session during
+an outage, with runtime marked **Status Unavailable**. Project server actions
+become available after the Mini status refresh succeeds. **Open Mini Project in
+Cursor** also works as an independent action when a project has no dev server.
+Project links and visibility preferences come from the Air's local configuration.
+
 ## Dual-Role Architecture (Host vs Client)
 
 Switchboard supports both machines in the Multi-Mac development topology:
 
 - **Host Mode (Mac Mini):** Direct server control. Manages local Node/Vite processes via `project-dev.sh`, monitors Mac Mini memory footprint, and exposes local port status.
-- **Client Mode (MacBook Air):** Remote workstation orchestrator. Manages remote development on the Mac Mini via `project-remote.sh` (`work`), with 1-click controls for:
-  - **Dev Tunnel (`macmini-tunnel`):** Connects or disconnects the SSH port-forwarding tunnel for all web and API ports (`5173-5181`, `3001-3006`).
+- **Client Mode (MacBook Air):** Controls development on the Mini and previews it through local SSH forwarding.
+  - **Dev Tunnel (`macmini-tunnel`):** Connects, disconnects or reconnects the configured SSH forwards through the workspace tunnel adapter.
   - **Docker Remote:** Connects or disconnects the remote Docker socket tunnel (MongoDB `:27018` and Redis `:6380`).
   - **Per-Project Session (`work <proj>`):** Uses existing Mini sources, starts or reuses its dev server, verifies the tunnel and HTTP readiness; does not sync or reconcile Git.
-  - **Per-Project Stop (`work stop <proj>`):** Stops the selected Mini dev server; the shared tunnel remains available.
+  - **Stop or Restart:** Runs the Mini launcher over SSH and reports its exit status. The shared tunnel remains available.
   - **Remote Editor:** Opens the catalog project directory in Cursor Remote SSH.
-  - **Browser Launch:** Opens `http://localhost:<webPort>` directly in the Air's browser when tunneled.
+  - **Open Dev Preview:** Checks the forwarded URL over HTTP before opening the browser.
 
 Role detection is automatic based on machine hostname (`mac-mini` = host, others = client), and can be toggled in the menu under _Role_ or via `./switchboard.sh role client|host|auto`.
 
@@ -110,8 +117,8 @@ disabled. Only `https` links are opened; ProjectsDocs needs its private portal U
 ### Counter
 
 The menu bar title is `⚡ in-use/total` on a client and `in-use/total` on a host. A
-project is in use when its state is not off. Archived projects, services and AI are
-not counted, and neither are projects you hid in the settings window: they leave both
+project is in use when its state is running or partial. Archived projects, services, AI
+and projects you hid in the settings window are excluded from both
 numbers. With no visible projects the title reads `0/0` and the header
 `Projects · 0 of 0 active`. The tooltip spells out the same numbers and adds
 `· n hidden` when any are hidden.
@@ -124,7 +131,7 @@ project:
 - **Visible in menu** checkbox and **order** (move up and down). These are saved per
   Mac in `.local/settings.json` (ignored by git).
 - **Local port**, read-only. Ports always come from the launcher catalog.
-- **Production** and **API** URLs, editable, `https` only. A row with no registry
+- **Production** and **API** URLs, editable on the Mini, `https` only. A row with no registry
   entry shows `No registry entry` and its fields are disabled; the window never
   creates registry entries. Clearing a field removes that link.
 
@@ -457,6 +464,12 @@ resume\tresume\t\t
 
 The example uses literal `\t` markers for readability; the launcher emits actual tabs.
 The project catalog is read from the launcher rather than copied into app settings.
+Both roles reuse its output while the launcher file identity and metadata remain
+stable. The host reads listeners every minute. The client checks local listeners
+on the same cadence and refreshes Mini status over SSH on the five-minute Git
+schedule, on menu open with a cooldown, and after project actions. A ready
+client port requires both a Mini listener reachable through loopback and a
+loopback listener owned by the configured Air dev tunnel.
 The app passes `ROOT` (the workspace), `LOG_DIR` (`/tmp/project-dev-logs`), and
 `NO_COLOR=1` to the launcher. It uses argument arrays rather than shell interpolation.
 

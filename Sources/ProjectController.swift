@@ -214,7 +214,7 @@ enum Controller {
     static func parseCatalog(_ text: String) throws -> [Project] {
         let projects = try text.split(separator: "\n").map { line -> Project in
             let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            guard fields.count == 4, !fields[0].isEmpty, !fields[1].isEmpty,
+            guard fields.count == 4, validRemoteKey(fields[0]), !fields[1].isEmpty,
                   (fields[3].isEmpty || Int(fields[3]).map { (1...65535).contains($0) } == true) else {
                 throw NSError(domain: "Switchboard", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid project catalog."])
             }
@@ -346,11 +346,18 @@ enum Controller {
     }
 
     static func listeningPorts(_ text: String) -> Set<Int> {
-        Set(text.split(separator: "\n").compactMap { line in
-            guard line.first == "n", let last = line.split(separator: ":").last else { return nil }
-            guard let port = Int(last), (1...65535).contains(port) else { return nil }
-            return port
-        })
+        Set(text.split(separator: "\n").compactMap { tcpPort($0) })
+    }
+
+    static func tcpPort(_ line: Substring, loopbackOnly: Bool = false, allowWildcard: Bool = false) -> Int? {
+        guard line.first == "n", let separator = line.lastIndex(of: ":"),
+              let port = Int(line[line.index(after: separator)...]), (1...65535).contains(port) else { return nil }
+        if loopbackOnly {
+            let address = line[line.index(after: line.startIndex)..<separator]
+            let wildcard = allowWildcard && (address == "*" || address == "0.0.0.0" || address == "[::]")
+            guard address == "127.0.0.1" || address == "[::1]" || wildcard else { return nil }
+        }
+        return port
     }
 
     static func state(project: Project, listening: Set<Int>, launcherAlive: Bool, git: ProjectGitStatus? = nil) -> ProjectStatus {
@@ -379,7 +386,7 @@ enum Controller {
               let map = try? JSONDecoder().decode([String: ProjectGitStatus].self, from: data) else {
             return [:]
         }
-        return map
+        return map.filter { !$0.value.repos.isEmpty }
     }
 
     static func gitStatus(for project: Project, in map: [String: ProjectGitStatus]) -> ProjectGitStatus? {
@@ -402,8 +409,7 @@ enum Controller {
     // `gitMap: nil` runs the git helper inline (CLI snapshot). The app passes its cached
     // map so the per-minute tick never spawns Git; Git refreshes on its own cadence.
     static func snapshot(root: URL, appRoot: URL? = nil, role: MachineRole, gitMap cachedGitMap: [String: ProjectGitStatus]? = nil,
-                         miniRuntime: MiniRuntime? = nil) throws -> ([ProjectStatus], RemoteStatus) {
-        let projects = try catalog(root: root)
+                         miniRuntime: MiniRuntime? = nil, projects: [Project]) throws -> ([ProjectStatus], RemoteStatus) {
         let result = try command("/usr/sbin/lsof", listenerArguments, root: root, includeStderr: false)
         guard result.status == 0 || (result.status == 1 && result.output.isEmpty) else {
             throw NSError(domain: "Switchboard", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not read listening ports."])
@@ -411,8 +417,9 @@ enum Controller {
         let allProjects = projects + registryServices(root: root, excluding: projects)
         let gitMap = cachedGitMap ?? workspaceGitStatuses(root: root, appRoot: appRoot, role: role)
         if role == .client {
-            let ps = try command("/bin/ps", ["-axww", "-o", "pid=,comm=,command="], root: root, includeStderr: false)
-            let tunnels = ClientTunnels(processes: ps.status == 0 ? ps.output : "", listeners: result.output)
+            let pids = ClientTunnels.sshListenerPIDs(result.output).map(String.init).joined(separator: ",")
+            let sshProcesses = pids.isEmpty ? "" : try command("/bin/ps", ["-ww", "-p", pids, "-o", "pid=,comm=,command="], root: root, includeStderr: false).output
+            let tunnels = ClientTunnels(processes: sshProcesses, listeners: result.output)
             let statuses = allProjects.map { project in
                 clientState(project: project, mini: miniRuntime, forwarded: tunnels.devPorts,
                             git: gitStatus(for: project, in: gitMap))
