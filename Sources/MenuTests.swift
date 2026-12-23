@@ -45,6 +45,13 @@ func menuSelfTest() throws {
     try check(Project(key: "registry-projectsdocs", directory: "ProjectsDocs", ports: [5190], webPort: 5190, launcherManaged: false).isService, "ProjectsDocs portal is a service")
 
     try check(Controller.docsPageURL(root: root, registryID: "a") == nil, "No docs page without portal configuration")
+    // Thin clients without ProjectsDocs checked out can fall back to workspace.registry.json's ideaDeskUrl.
+    let registryWithOrigin = """
+    {"ideaDeskUrl":"https://registry-mini.example.test/","projects":[]}
+    """
+    try registryWithOrigin.write(to: file, atomically: true, encoding: .utf8)
+    try check(Controller.portalURL(root: root)?.absoluteString == "https://registry-mini.example.test/docs/", "Portal URL falls back to workspace.registry.json when docs.config.json is absent")
+    try json.write(to: file, atomically: true, encoding: .utf8)
     let configDirectory = root.appendingPathComponent("ProjectsDocs")
     try FileManager.default.createDirectory(at: configDirectory, withIntermediateDirectories: true)
     try JSONSerialization.data(withJSONObject: ["ideaDeskUrl": "https://mini.example.test/"]).write(to: configDirectory.appendingPathComponent("docs.config.json"))
@@ -557,8 +564,16 @@ private func settingsSelfTest(check: (@autoclosure () -> Bool, String) throws ->
     try check(cursorCode == 23, "Cursor failure propagates unchanged")
     let cursorOutput = try String(contentsOf: remoteLog)
     try check(cursorOutput == "--remote\nssh-remote+macmini\n" + canonical.output, "Cursor receives remote folder as one literal argument")
-    let sshCode = try Controller.openRemoteProject(root: root, project: remoteProject, log: remoteLog, cursorExecutable: "/missing") { _, _ in CommandResult(status: 255, output: "SSH unavailable") }
-    try check(sshCode == 255, "SSH failure prevents editor execution")
+    let sshMissingDirLog = root.appendingPathComponent("missing-ssh-log-dir/remote.log")
+    let sshCode = try Controller.openRemoteProject(root: root, project: remoteProject, log: sshMissingDirLog, cursorExecutable: "/missing") { _, _ in CommandResult(status: 255, output: "SSH unavailable") }
+    try check(sshCode == 255 && (try? String(contentsOf: sshMissingDirLog, encoding: .utf8)) == "SSH unavailable", "SSH failure creates missing log dir and prevents editor execution")
+    let antigravityOnly = Controller.detectRemoteEditor(root: root, isExecutable: { $0.hasSuffix("/antigravity-ide") }, pathEnv: "/custom/bin")
+    try check(antigravityOnly == RemoteEditor(name: "Antigravity IDE", executable: "/custom/bin/antigravity-ide"), "Detects Antigravity IDE CLI on PATH first")
+    let antigravityApp = Controller.detectRemoteEditor(root: root, isExecutable: { $0 == "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide" || $0 == "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" }, pathEnv: "")
+    try check(antigravityApp?.name == "Antigravity IDE", "Prefers Antigravity IDE over Cursor when both are installed")
+    let cursorFallback = Controller.detectRemoteEditor(root: root, isExecutable: { $0 == "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" }, pathEnv: "")
+    try check(cursorFallback?.name == "Cursor", "Falls back to Cursor when Antigravity IDE is not installed")
+    try check(Controller.detectRemoteEditor(root: root, isExecutable: { _ in false }, pathEnv: "") == nil, "Returns nil when no remote editor CLI is installed")
     for badPath in ["relative/path", "/one\n/two"] {
         do { _ = try Controller.cursorArguments(remotePath: badPath); throw NSError(domain: "Test", code: 1) }
         catch let error as NSError { try check(error.domain == "Switchboard", "Malformed remote path rejected") }

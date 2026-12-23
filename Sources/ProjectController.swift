@@ -55,6 +55,19 @@ struct RemoteStatus: Codable {
     var dockerTunnelPID: Int? = nil
     var localMongoActive: Bool = false
     var localRedisActive: Bool = false
+    var miniMongoActive: Bool = false
+    var miniRedisActive: Bool = false
+}
+
+enum GitRefreshOutcome: Equatable {
+    case updated([String: ProjectGitStatus])
+    case busy
+    case failed
+}
+
+struct RemoteEditor: Equatable {
+    let name: String
+    let executable: String
 }
 
 struct RepoGitStatus: Codable, Equatable {
@@ -283,20 +296,27 @@ enum Controller {
         return services.filter { !$0.archived } + services.filter(\.archived)
     }
 
-    // Reuse the private origin owned by ProjectsDocs; never open its public copy.
+    // Reuse the private origin owned by ProjectsDocs (or workspace.registry.json on
+    // a thin client without ProjectsDocs checked out); never open the public copy.
     static func portalURL(root: URL) -> URL? {
-        let file = root.appendingPathComponent("ProjectsDocs/docs.config.json")
-        guard let data = try? Data(contentsOf: file),
-              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let origin = config["ideaDeskUrl"] as? String,
-              var components = URLComponents(string: origin),
-              components.scheme == "https", components.host != nil,
-              components.port == nil || components.port == 443,
-              components.user == nil, components.password == nil else { return nil }
-        components.path = "/docs/"
-        components.query = nil
-        components.fragment = nil
-        return components.url
+        let candidates = [
+            root.appendingPathComponent("ProjectsDocs/docs.config.json"),
+            root.appendingPathComponent("workspace.registry.json"),
+        ]
+        for file in candidates {
+            guard let data = try? Data(contentsOf: file),
+                  let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let origin = config["ideaDeskUrl"] as? String,
+                  var components = URLComponents(string: origin),
+                  components.scheme == "https", components.host != nil,
+                  components.port == nil || components.port == 443,
+                  components.user == nil, components.password == nil else { continue }
+            components.path = "/docs/"
+            components.query = nil
+            components.fragment = nil
+            return components.url
+        }
+        return nil
     }
 
     static func portalStartCommand(role: MachineRole) -> (executable: String, arguments: [String]) {
@@ -371,22 +391,35 @@ enum Controller {
         return ProjectStatus(project: project, state: state, listening: active, git: git)
     }
 
-    static func workspaceGitStatuses(root: URL, appRoot: URL?, role: MachineRole) -> [String: ProjectGitStatus] {
+    static func parseGitStatusResult(_ result: CommandResult?) -> GitRefreshOutcome {
+        guard let result else { return .failed }
+        if result.status == 75 { return .busy }
+        guard result.status == 0,
+              let data = result.output.data(using: .utf8),
+              let map = try? JSONDecoder().decode([String: ProjectGitStatus].self, from: data) else {
+            return .failed
+        }
+        return .updated(map.filter { !$0.value.repos.isEmpty })
+    }
+
+    static func fetchWorkspaceGitStatuses(root: URL, appRoot: URL?, role: MachineRole) -> GitRefreshOutcome {
         let result: CommandResult?
         if role == .client {
             let script = #"exec /usr/bin/python3 "$HOME/Projects/Switchboard/scripts/project-git-status.py" --root "$HOME/Projects""#
             result = try? command("/usr/bin/ssh", miniSSHArguments(script), root: root, timeout: gitStatusTimeout, includeStderr: false)
         } else {
             let helper = (appRoot ?? root.appendingPathComponent("Switchboard")).appendingPathComponent("scripts/project-git-status.py")
-            guard FileManager.default.fileExists(atPath: helper.path) else { return [:] }
+            guard FileManager.default.fileExists(atPath: helper.path) else { return .failed }
             result = try? command("/usr/bin/python3", [helper.path, "--root", root.path], root: root, timeout: gitStatusTimeout, includeStderr: false)
         }
-        guard let result, result.status == 0,
-              let data = result.output.data(using: .utf8),
-              let map = try? JSONDecoder().decode([String: ProjectGitStatus].self, from: data) else {
-            return [:]
+        return parseGitStatusResult(result)
+    }
+
+    static func workspaceGitStatuses(root: URL, appRoot: URL?, role: MachineRole) -> [String: ProjectGitStatus] {
+        switch fetchWorkspaceGitStatuses(root: root, appRoot: appRoot, role: role) {
+        case .updated(let map): return map
+        case .busy, .failed: return [:]
         }
-        return map.filter { !$0.value.repos.isEmpty }
     }
 
     static func gitStatus(for project: Project, in map: [String: ProjectGitStatus]) -> ProjectGitStatus? {
@@ -426,6 +459,8 @@ enum Controller {
             }
             var status = tunnels.status
             status.hostReachable = miniRuntime != nil
+            status.miniMongoActive = miniRuntime?.ports.contains(27018) ?? false
+            status.miniRedisActive = miniRuntime?.ports.contains(6380) ?? false
             return (statuses, status)
         }
         let ports = listeningPorts(result.output)
@@ -477,12 +512,33 @@ enum Controller {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    static func cursorArguments(remotePath: String) throws -> [String] {
+    static func remoteEditorArguments(remotePath: String) throws -> [String] {
         let path = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard path.hasPrefix("/"), !path.contains("\n"), !path.contains("\0") else {
             throw NSError(domain: "Switchboard", code: 11, userInfo: [NSLocalizedDescriptionKey: "Mini returned an invalid project path."])
         }
         return ["--remote", "ssh-remote+macmini", path]
+    }
+
+    static func cursorArguments(remotePath: String) throws -> [String] {
+        try remoteEditorArguments(remotePath: remotePath)
+    }
+
+    static func detectRemoteEditor(root: URL,
+                                   isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) },
+                                   pathEnv: String? = nil) -> RemoteEditor? {
+        let dirs = (pathEnv ?? environment(root: root)["PATH"] ?? "").split(separator: ":").map(String.init)
+        let antigravityPaths = dirs.map { "\($0)/antigravity-ide" }
+            + ["/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide"]
+        if let found = antigravityPaths.first(where: isExecutable) {
+            return RemoteEditor(name: "Antigravity IDE", executable: found)
+        }
+        let cursorPaths = dirs.map { "\($0)/cursor" }
+            + ["/Applications/Cursor.app/Contents/Resources/app/bin/cursor"]
+        if let found = cursorPaths.first(where: isExecutable) {
+            return RemoteEditor(name: "Cursor", executable: found)
+        }
+        return nil
     }
 
     static func openRemoteProject(root: URL, project: Project, log: URL,
@@ -492,14 +548,15 @@ enum Controller {
         let run = resolve ?? { executable, arguments in try command(executable, arguments, root: root) }
         let result = try run("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "macmini", remoteCommand])
         guard result.status == 0 else {
+            try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(result.output.utf8).write(to: log)
             return result.status
         }
-        let arguments = try cursorArguments(remotePath: result.output)
-        let paths = (environment(root: root)["PATH"] ?? "").split(separator: ":").map { "\($0)/cursor" }
-            + ["/Applications/Cursor.app/Contents/Resources/app/bin/cursor"]
-        guard let executable = cursorExecutable ?? paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-            throw NSError(domain: "Switchboard", code: 12, userInfo: [NSLocalizedDescriptionKey: "Cursor CLI unavailable. Enable its cursor shell command or install Cursor in Applications."])
+        let arguments = try remoteEditorArguments(remotePath: result.output)
+        guard let executable = cursorExecutable ?? detectRemoteEditor(root: root)?.executable else {
+            throw NSError(domain: "Switchboard", code: 12, userInfo: [
+                NSLocalizedDescriptionKey: "Remote editor CLI unavailable. Install Antigravity IDE or Cursor in Applications (or expose antigravity-ide/cursor on PATH)."
+            ])
         }
         // Process.arguments preserves spaces, quotes and shell metacharacters literally.
         return try executeCommand(root: root, executable: executable, arguments: arguments, log: log)
@@ -521,6 +578,7 @@ enum Controller {
     }
 
     static func executeCommand(root: URL, executable: String, arguments: [String], log: URL, timeout: TimeInterval = defaultExecuteTimeout) throws -> Int32 {
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: log.path) {
             guard FileManager.default.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
                 throw CocoaError(.fileWriteUnknown)

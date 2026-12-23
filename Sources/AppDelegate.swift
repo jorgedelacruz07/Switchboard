@@ -9,7 +9,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // One Git helper at a time; the helper bounds its own per-repo concurrency.
     private static let gitRefreshQueue = DispatchQueue(label: "projects.menu.git-refresh", qos: .utility)
     private let snapshotQueue = DispatchQueue(label: "projects.menu.snapshot", qos: .utility)
+    private static let timestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        formatter.locale = Locale(identifier: "en_US")
+        return formatter
+    }()
     private var hostCatalog = HostCatalogCache()
+    private var symbolCache: [String: NSImage] = [:]
+    private var wakeObserver: NSObjectProtocol?
+    private var menuNeedsRebuild = false
+    private var remoteEditorName = "Antigravity IDE"
+    private var resultTextView: NSTextView?
 
     let root: URL
     let appRoot: URL
@@ -83,6 +95,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.setAccessibilityLabel("Switchboard")
     }
 
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         updateStatusItemAppearance()
         rebuildMenu()
@@ -97,6 +115,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer?.tolerance = 10
         gitTimer = Timer.scheduledTimer(withTimeInterval: RefreshPolicy.gitRefreshInterval, repeats: true) { [weak self] _ in self?.refreshGit() }
         gitTimer?.tolerance = 30
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // Allow network interfaces and Tailscale a brief moment to resume after wake.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                self?.refresh(forceGit: true)
+            }
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -106,20 +134,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func menuDidClose(_ menu: NSMenu) {
         tracking = false
+        guard menuNeedsRebuild else { return }
+        menuNeedsRebuild = false
         DispatchQueue.main.async { if !self.tracking { self.rebuildMenu() } }
+    }
+
+    private func scheduleMenuRebuild() {
+        if tracking {
+            menuNeedsRebuild = true
+        } else {
+            menuNeedsRebuild = false
+            rebuildMenu()
+        }
     }
 
     @objc func refreshUsage() {
         guard usageEnabled, !usageRefreshing, lastUsageRefresh.map({ Date().timeIntervalSince($0) >= 60 }) ?? true else { return }
         usageRefreshing = true
         lastUsageRefresh = Date()
-        if !tracking { rebuildMenu() }
+        scheduleMenuRebuild()
         Self.aiRefreshQueue.async {
             let values = UsageReader.all(root: self.root, appRoot: self.appRoot)
             DispatchQueue.main.async {
                 self.usage = values
                 self.usageRefreshing = false
-                if !self.tracking { self.rebuildMenu() }
+                self.scheduleMenuRebuild()
             }
         }
     }
@@ -135,7 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard providerStatusEnabled, !providerStatusRefreshing,
               lastProviderStatusRefresh.map({ Date().timeIntervalSince($0) >= 60 }) ?? true else { return }
         providerStatusRefreshing = true
-        if !tracking { rebuildMenu() }
+        scheduleMenuRebuild()
         Self.aiRefreshQueue.async {
             let result = Result { try AIProviderStatusReader.all(appRoot: self.appRoot) }
             DispatchQueue.main.async {
@@ -148,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .failure(let error):
                     self.providerStatusError = error.localizedDescription
                 }
-                if !self.tracking { self.rebuildMenu() }
+                self.scheduleMenuRebuild()
             }
         }
     }
@@ -170,13 +209,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 if let index = self.usage.firstIndex(where: { $0.id == "codex" }) { self.usage[index] = value }
                 self.usageRefreshing = false
-                if !self.tracking { self.rebuildMenu() }
+                self.scheduleMenuRebuild()
             }
         }
     }
 
     var currentMiniRuntime: MiniRuntime? {
-        miniRuntime.flatMap { Date().timeIntervalSince($0.checkedAt) < RefreshPolicy.gitRefreshInterval + 60 ? $0 : nil }
+        miniRuntime.flatMap { Date().timeIntervalSince($0.checkedAt) < RefreshPolicy.miniRuntimeMaxAge ? $0 : nil }
     }
 
     var canControlMini: Bool {
@@ -184,10 +223,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func refresh(forceGit: Bool = false, forceCatalog: Bool = false) {
-        if forceGit { refreshGit(force: true) }
+        if forceGit && role == .host { refreshGit(force: true) }
         guard !refreshing else {
             refreshPending = true
             catalogRefreshPending = catalogRefreshPending || forceCatalog
+            if forceGit { gitRefreshPending = true }
             return
         }
         refreshing = true
@@ -195,13 +235,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let root = self.root
         let currentRole = self.role
         let revision = roleRevision
-        let mini = currentMiniRuntime
-        let remoteProjects = miniCatalog?.projects ?? []
+        let cachedMiniCatalog = forceCatalog ? nil : self.miniCatalog
         let cachedGit = self.gitMap
         snapshotQueue.async {
-            let result = Result {
-                let projects = currentRole == .client ? remoteProjects : try self.hostCatalog.read(root: root, force: forceCatalog)
-                return try Controller.snapshot(root: root, role: currentRole, gitMap: cachedGit, miniRuntime: mini, projects: projects)
+            var fetchedMini: MiniRuntime?
+            var nextMiniCatalog = cachedMiniCatalog
+            var nextMiniError: String?
+            var detectedEditor: String?
+            let result: Result<([ProjectStatus], RemoteStatus), Error>
+            if currentRole == .client {
+                let miniResult = Result { try Controller.miniRuntime(root: root, cachedCatalog: cachedMiniCatalog) }
+                let projects: [Project]
+                switch miniResult {
+                case .success(let mini):
+                    fetchedMini = mini
+                    nextMiniCatalog = mini.catalog
+                    nextMiniError = nil
+                    projects = mini.catalog.projects
+                case .failure(let error):
+                    fetchedMini = nil
+                    nextMiniError = error.localizedDescription
+                    // Keep the last Mini catalog during an outage; if booting offline, use the
+                    // local workspace catalog as a display-only placeholder while keeping state unavailable.
+                    projects = cachedMiniCatalog?.projects ?? ((try? self.hostCatalog.read(root: root)) ?? [])
+                }
+                detectedEditor = Controller.detectRemoteEditor(root: root)?.name
+                result = Result {
+                    try Controller.snapshot(root: root, role: .client, gitMap: cachedGit, miniRuntime: fetchedMini, projects: projects)
+                }
+            } else {
+                result = Result {
+                    let projects = try self.hostCatalog.read(root: root, force: forceCatalog)
+                    return try Controller.snapshot(root: root, role: .host, gitMap: cachedGit, miniRuntime: nil, projects: projects)
+                }
             }
             // A missing or malformed registry yields no entries: the menu renders without links.
             let entries = Registry.entries(root: root)
@@ -210,11 +276,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.refreshing = false
                 let pending = self.refreshPending
                 let reloadCatalog = self.catalogRefreshPending
+                let triggerGit = forceGit || self.gitRefreshPending
                 self.refreshPending = false
                 self.catalogRefreshPending = false
                 defer { if pending { self.refresh(forceCatalog: reloadCatalog) } }
                 guard self.roleRevision == revision else {
                     return
+                }
+                if currentRole == .client {
+                    self.miniRuntime = fetchedMini
+                    if let nextMiniCatalog { self.miniCatalog = nextMiniCatalog }
+                    self.miniStatusError = nextMiniError
+                    if let detectedEditor { self.remoteEditorName = detectedEditor }
                 }
                 switch result {
                 case .success(let (values, remote)):
@@ -228,7 +301,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.registryEntries = entries
                 self.portalBase = portal
                 self.updateStatusTitle()
-                if !self.tracking { self.rebuildMenu() }
+                self.scheduleMenuRebuild()
+                if currentRole == .client && (triggerGit || self.loginReport == nil) {
+                    self.refreshGit(force: triggerGit)
+                }
             }
         }
     }
@@ -245,28 +321,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let currentAppRoot = self.appRoot
         let currentRole = self.role
         let revision = roleRevision
-        let catalog = miniCatalog
+        let shouldProbeGit = currentRole == .host || currentMiniRuntime != nil
         Self.gitRefreshQueue.async {
             let loginReport = self.loginService.diagnostic()
-            var mayReadGit = true
-            if currentRole == .client {
-                let result = Result { try Controller.miniRuntime(root: root, cachedCatalog: catalog) }
-                if case .failure = result { mayReadGit = false }
-                DispatchQueue.main.async {
-                    guard self.roleRevision == revision else { return }
-                    switch result {
-                    case .success(let mini):
-                        self.miniRuntime = mini
-                        self.miniCatalog = mini.catalog
-                        self.miniStatusError = nil
-                    case .failure(let error):
-                        self.miniRuntime = nil
-                        self.miniStatusError = error.localizedDescription
-                    }
-                    self.refresh()
-                }
-            }
-            let map = mayReadGit ? Controller.workspaceGitStatuses(root: root, appRoot: currentAppRoot, role: currentRole) : [:]
+            let gitOutcome: GitRefreshOutcome = shouldProbeGit
+                ? Controller.fetchWorkspaceGitStatuses(root: root, appRoot: currentAppRoot, role: currentRole)
+                : .failed
             DispatchQueue.main.async {
                 self.gitRefreshing = false
                 let pending = self.gitRefreshPending
@@ -274,10 +334,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 defer { if pending || self.roleRevision != revision { self.refreshGit(force: true) } }
                 self.loginReport = loginReport
                 guard self.roleRevision == revision else { return }
-                self.gitMap = map
-                self.statuses = Controller.applying(map, to: self.statuses)
+                // Preserve the last valid Git snapshot on lock contention (exit 75) or transient SSH failures.
+                if case .updated(let map) = gitOutcome {
+                    self.gitMap = map
+                    self.statuses = Controller.applying(map, to: self.statuses)
+                }
                 self.updateStatusTitle()
-                if !self.tracking { self.rebuildMenu() }
+                self.scheduleMenuRebuild()
             }
         }
     }
@@ -325,7 +388,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func appendWorkspaceHandoff(to menu: NSMenu) {
         item("Workspace files · Mac Mini", in: menu)
-        item(role == .client ? "Edit through Cursor Remote SSH" : "Authoritative working files on this Mac", in: menu)
+        item(role == .client ? "Edit through \(remoteEditorName) Remote SSH" : "Authoritative working files on this Mac", in: menu)
     }
 
     // MARK: Projects group
@@ -347,8 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let archived = visible.filter { MenuModel.group(of: $0.project) == .archived }
         if !archived.isEmpty {
             let row = NSMenuItem(title: "Archived (\(archived.count))", action: nil, keyEquivalent: "")
-            row.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: "Archived")?
-                .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.tertiaryLabelColor]))
+            row.image = tintedSymbol("archivebox", color: .tertiaryLabelColor, colorKey: "tertiary", accessibility: "Archived")
             let sub = NSMenu()
             sub.autoenablesItems = false
             for status in archived { sub.addItem(projectRow(status)) }
@@ -365,43 +427,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return row
     }
 
+    private func tintedSymbol(_ symbol: String, color: NSColor, colorKey: String, accessibility: String) -> NSImage? {
+        let key = "\(symbol)|\(colorKey)"
+        if let cached = symbolCache[key] { return cached }
+        guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibility)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color])) else { return nil }
+        symbolCache[key] = image
+        return image
+    }
+
     func statusImage(_ status: ProjectStatus) -> NSImage? {
         let project = status.project
         let color: NSColor
+        let colorKey: String
         let symbol: String
         if project.archived {
-            color = .tertiaryLabelColor; symbol = "archivebox"
+            color = .tertiaryLabelColor; colorKey = "tertiary"; symbol = "archivebox"
         } else if !project.hasServer {
             symbol = "arrow.triangle.branch"
             if let git = status.git {
                 if git.dirty > 0 {
-                    color = .systemOrange
+                    color = .systemOrange; colorKey = "orange"
                 } else if git.ahead > 0 {
-                    color = .systemBlue
+                    color = .systemBlue; colorKey = "blue"
                 } else if git.behind > 0 {
-                    color = .systemYellow
+                    color = .systemYellow; colorKey = "yellow"
                 } else {
-                    color = .systemGreen
+                    color = .systemGreen; colorKey = "green"
                 }
             } else {
-                color = .secondaryLabelColor
+                color = .secondaryLabelColor; colorKey = "secondary"
             }
         } else if role == .client {
             if !project.launcherManaged {
-                color = status.state.color; symbol = "circle.fill"
+                color = status.state.color; colorKey = status.state.rawValue; symbol = "circle.fill"
             } else if status.state == .on {
-                color = .systemGreen; symbol = "circle.fill"
+                color = .systemGreen; colorKey = "green"; symbol = "circle.fill"
             } else if status.state == .partial {
-                color = .systemOrange; symbol = "circle.lefthalf.filled"
+                color = .systemOrange; colorKey = "orange"; symbol = "circle.lefthalf.filled"
             } else {
-                color = .secondaryLabelColor; symbol = "circle.fill"
+                color = .secondaryLabelColor; colorKey = "secondary"; symbol = "circle.fill"
             }
         } else {
             color = status.state.color
+            colorKey = status.state.rawValue
             symbol = status.state == .partial ? "circle.lefthalf.filled" : (status.state == .archived ? "archivebox" : "circle.fill")
         }
-        return NSImage(systemSymbolName: symbol, accessibilityDescription: MenuModel.stateLabel(status, role: role))?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [color]))
+        return tintedSymbol(symbol, color: color, colorKey: colorKey, accessibility: MenuModel.stateLabel(status, role: role))
     }
 
     // Production, API, repository and ProjectsDocs rows; links that are not configured are omitted.
@@ -427,7 +499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         if role == .client {
-            item("Open Mini Project in Cursor", in: sub, action: #selector(openRemoteProject(_:)), value: project.key, enabled: busy == nil)
+            item("Open Mini Project in \(remoteEditorName)", in: sub, action: #selector(openRemoteProject(_:)), value: project.key, enabled: busy == nil)
         }
         if project.launcherManaged {
             if role == .client {
@@ -485,8 +557,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if role == .host {
             openItems.append(("Reveal in Finder", #selector(revealInFinder(_:)), project.key))
         }
-        if project.launcherManaged && role == .host {
-            openItems.append(("View Logs", #selector(openLog(_:)), project.key))
+        if project.launcherManaged {
+            if role == .host {
+                openItems.append(("View Logs", #selector(openLog(_:)), project.key))
+            } else if canControlMini {
+                openItems.append(("View Remote Logs…", #selector(openLog(_:)), project.key))
+            }
         }
 
         if !openItems.isEmpty {
@@ -597,8 +673,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Remote Infrastructure / Dev Tunnel
         let tunnel = NSMenuItem(title: remoteStatus.devTunnelActive ? "Dev Tunnel · Connected (PID \(remoteStatus.devTunnelPID ?? 0))" : "Dev Tunnel · Inactive", action: nil, keyEquivalent: "")
-        tunnel.image = NSImage(systemSymbolName: remoteStatus.devTunnelActive ? "bolt.horizontal.fill" : "bolt.horizontal", accessibilityDescription: "Tunnel")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [remoteStatus.devTunnelActive ? .systemGreen : .secondaryLabelColor]))
+        tunnel.image = tintedSymbol(
+            remoteStatus.devTunnelActive ? "bolt.horizontal.fill" : "bolt.horizontal",
+            color: remoteStatus.devTunnelActive ? .systemGreen : .secondaryLabelColor,
+            colorKey: remoteStatus.devTunnelActive ? "green" : "secondary",
+            accessibility: "Tunnel"
+        )
         let tunnelSub = NSMenu()
         tunnelSub.autoenablesItems = false
         item(remoteStatus.devTunnelActive ? "Loopback forwarding through macmini-tunnel" : "Dev tunnel listeners unavailable", in: tunnelSub)
@@ -614,11 +694,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Remote Docker Tunnel (Mongo :27018 / Redis :6380)
         let dockerItem = NSMenuItem(title: remoteStatus.dockerTunnelActive ? "Docker Remote · Connected (:27018, :6380)" : "Docker Remote · Inactive", action: nil, keyEquivalent: "")
-        dockerItem.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: "Docker")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [remoteStatus.dockerTunnelActive ? .systemGreen : .secondaryLabelColor]))
+        dockerItem.image = tintedSymbol("server.rack", color: remoteStatus.dockerTunnelActive ? .systemGreen : .secondaryLabelColor, colorKey: remoteStatus.dockerTunnelActive ? "green" : "secondary", accessibility: "Docker")
         let dockerSub = NSMenu()
         dockerSub.autoenablesItems = false
         item(remoteStatus.dockerTunnelActive ? "Remote Docker socket, Mongo & Redis active" : "Remote Docker tunnel is closed", in: dockerSub)
+        if remoteStatus.hostReachable == true {
+            let mongoText = remoteStatus.miniMongoActive ? "Mongo :27018 ●" : "Mongo :27018 ○"
+            let redisText = remoteStatus.miniRedisActive ? "Redis :6380 ●" : "Redis :6380 ○"
+            item("Mac Mini infra · \(mongoText)  \(redisText)", in: dockerSub)
+        }
         dockerSub.addItem(.separator())
         if remoteStatus.dockerTunnelActive {
             item("Disconnect Docker Remote", in: dockerSub, action: #selector(control(_:)), value: ["docker-remote", "down"], enabled: busy == nil)
@@ -634,8 +718,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mongoText = remoteStatus.localMongoActive ? "Mongo :27018 ●" : "Mongo :27018 ○"
         let redisText = remoteStatus.localRedisActive ? "Redis :6380 ●" : "Redis :6380 ○"
         let infraItem = NSMenuItem(title: "Shared Infra · \(mongoText)  \(redisText)", action: nil, keyEquivalent: "")
-        infraItem.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: "Docker")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [(remoteStatus.localMongoActive && remoteStatus.localRedisActive) ? .systemGreen : .systemOrange]))
+        let infraReady = remoteStatus.localMongoActive && remoteStatus.localRedisActive
+        infraItem.image = tintedSymbol("server.rack", color: infraReady ? .systemGreen : .systemOrange, colorKey: infraReady ? "green" : "orange", accessibility: "Docker")
         let infraSub = NSMenu()
         infraSub.autoenablesItems = false
         item(remoteStatus.localMongoActive ? "● MongoDB 8 replica set active on :27018" : "○ MongoDB inactive on :27018", in: infraSub)
@@ -683,7 +767,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func settingsDidSave() {
         prefs = MenuPreferences.load(appRoot: appRoot)
         updateStatusTitle()
-        if !tracking { rebuildMenu() }
+        scheduleMenuRebuild()
         let root = self.root
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let entries = Registry.entries(root: root)
@@ -692,7 +776,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 self.registryEntries = entries
                 self.portalBase = portal
-                if !self.tracking { self.rebuildMenu() }
+                self.scheduleMenuRebuild()
             }
         }
     }
@@ -706,9 +790,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item(value.source, in: sub)
             item(value.detail, in: sub)
             sub.addItem(.separator())
-            let formatter = DateFormatter()
-            formatter.dateStyle = .medium; formatter.timeStyle = .short
-            formatter.locale = Locale(identifier: "en_US")
+            let formatter = Self.timestampFormatter
             if let measured = value.measuredAt {
                 item("Updated \(formatter.string(from: measured))\(value.stale ? " · stale" : "")", in: sub)
             }
@@ -752,11 +834,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 sub.autoenablesItems = false
                 item(provider.detail, in: sub)
                 if let checked = lastProviderStatusRefresh {
-                    let formatter = DateFormatter()
-                    formatter.dateStyle = .medium
-                    formatter.timeStyle = .short
-                    formatter.locale = Locale(identifier: "en_US")
-                    item("Checked \(formatter.string(from: checked))", in: sub)
+                    item("Checked \(Self.timestampFormatter.string(from: checked))", in: sub)
                 }
                 row.submenu = sub
                 menu.addItem(row)
@@ -901,16 +979,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func refreshNow() { refresh(forceGit: true, forceCatalog: true) }
     @objc func openWeb(_ sender: NSMenuItem) {
         guard let port = sender.representedObject as? Int, (1...65535).contains(port),
-              let url = URL(string: "http://localhost:\(port)") else { return }
+              let url = URL(string: "http://localhost:\(port)"),
+              let probeURL = URL(string: "http://127.0.0.1:\(port)") else { return }
         guard role == .client else {
             NSWorkspace.shared.open(url)
             return
         }
-        guard canControlMini, statuses.contains(where: { $0.project.launcherManaged && $0.project.webPort == port && $0.listening.contains(port) }) else { return }
+        guard canControlMini else {
+            showText("Dev Preview Unavailable", miniStatusError ?? "Mac Mini status is currently unavailable. Refresh status once macmini is reachable.")
+            return
+        }
+        guard statuses.contains(where: { $0.project.launcherManaged && $0.project.webPort == port && $0.listening.contains(port) }) else {
+            showText("Dev Preview Unavailable", "Port :\(port) is not currently forwarded by the Air's dev tunnel. Check Dev Tunnel status and try again.")
+            return
+        }
         runAction(message: "Checking Dev Preview…", openAfter: url, refreshAfter: false) {
-            let result = try Controller.command("/usr/bin/curl", ["--noproxy", "*", "--fail", "--silent", "--max-time", "4", "-o", "/dev/null", url.absoluteString], root: self.root, timeout: 5)
+            // Probe IPv4 loopback directly to match macmini-tunnel's 127.0.0.1 LocalForward.
+            let result = try Controller.command("/usr/bin/curl", ["--noproxy", "*", "--fail", "--silent", "--max-time", "8", "-o", "/dev/null", probeURL.absoluteString], root: self.root, timeout: 10)
             guard result.status == 0 else {
-                throw NSError(domain: "Switchboard", code: 14, userInfo: [NSLocalizedDescriptionKey: "Dev Preview is unavailable on localhost:\(port). Check the Mini dev server and the Air’s dev tunnel."])
+                throw NSError(domain: "Switchboard", code: 14, userInfo: [NSLocalizedDescriptionKey: "Dev Preview is unavailable on localhost:\(port). Check the Mini dev server and the Air's dev tunnel."])
             }
             return 0
         }
@@ -919,12 +1006,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func openLog(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
         if role == .client {
+            guard busy == nil, canControlMini else { return }
             let proj = statuses.first(where: { $0.project.key == key })?.project.name ?? key
-            let syncLog = URL(fileURLWithPath: "/tmp/project-remote-sync-\(proj).log")
-            if FileManager.default.fileExists(atPath: syncLog.path) {
-                NSWorkspace.shared.open(syncLog)
-            } else {
-                showText("Live Sync Logs for \(proj)", "No sync logs found at \(syncLog.path). Start working on this project to begin syncing.")
+            worker.async {
+                let result = Result { try Controller.remoteLogs(root: self.root, key: key) }
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success(let text):
+                        self.showText("Remote Logs · \(proj)", text)
+                    case .failure(let error):
+                        self.showText("Remote Logs · \(proj)", error.localizedDescription)
+                    }
+                }
             }
         } else {
             let file = Controller.logDirectory.appendingPathComponent("\(key)-dev.log")
@@ -965,7 +1058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard role == .client, busy == nil,
               let key = sender.representedObject as? String,
               let project = statuses.first(where: { $0.project.key == key })?.project else { return }
-        runAction(message: "Opening Mini project in Cursor…", refreshAfter: false) {
+        runAction(message: "Opening Mini project in \(remoteEditorName)…", refreshAfter: false) {
             try Controller.openRemoteProject(root: self.root, project: project, log: self.actionLog)
         }
     }
@@ -996,6 +1089,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
+        if role == .client, action == "quick" {
+            guard let args = Controller.remoteQuickArguments(key: target, projects: projects) else { return }
+            runAction(message: "Running remote quick check for \(target) on Mac Mini…", refreshAfter: false) {
+                try Controller.executeCommand(root: self.root, executable: "/usr/bin/ssh", arguments: args, log: self.actionLog)
+            }
+            return
+        }
+        if role == .client, action == "deploy" {
+            guard let args = Controller.remoteDeployArguments(key: target, projects: projects) else { return }
+            runAction(message: "Deploying \(target) via Mac Mini…", refreshAfter: false) {
+                try Controller.executeCommand(root: self.root, executable: "/usr/bin/ssh", arguments: args, log: self.actionLog)
+            }
+            return
+        }
 
         let execution: (script: String, args: [String], busyMsg: String)
         if role == .client {
@@ -1004,10 +1111,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let name = target == "all" ? "all projects" : target
                 guard let request = Controller.remoteWorkAction(action: "start", key: target, projects: projects) else { return }
                 execution = (request.script, request.arguments, "Starting remote work for \(name)…")
-            case "quick":
-                execution = ("project-remote.sh", ["quick", target], "Running remote quick check for \(target) on Mac Mini…")
-            case "deploy":
-                execution = ("project-remote.sh", ["deploy", target], "Deploying \(target) via Mac Mini…")
             case "tunnel":
                 let verb: String
                 let args: [String]
@@ -1123,23 +1226,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func showText(_ title: String, _ text: String) {
-        let window = resultWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 440), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
+        let window: NSWindow
+        let view: NSTextView
+        if let existing = resultWindow, let existingView = resultTextView {
+            window = existing
+            view = existingView
+        } else {
+            let created = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 780, height: 440), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            created.isReleasedWhenClosed = false
+            let scroll = NSScrollView(frame: created.contentView!.bounds)
+            scroll.autoresizingMask = [.width, .height]
+            scroll.hasVerticalScroller = true
+            let textView = NSTextView(frame: scroll.bounds)
+            textView.isEditable = false
+            textView.isSelectable = true
+            textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            textView.autoresizingMask = [.width]
+            textView.textContainer?.widthTracksTextView = true
+            scroll.documentView = textView
+            created.contentView = scroll
+            created.center()
+            resultWindow = created
+            resultTextView = textView
+            window = created
+            view = textView
+        }
         window.title = title
-        let scroll = NSScrollView(frame: window.contentView!.bounds)
-        scroll.autoresizingMask = [.width, .height]
-        scroll.hasVerticalScroller = true
-        let view = NSTextView(frame: scroll.bounds)
-        view.isEditable = false
-        view.isSelectable = true
-        view.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         view.string = text
-        view.autoresizingMask = [.width]
-        view.textContainer?.widthTracksTextView = true
-        scroll.documentView = view
-        window.contentView = scroll
-        if resultWindow == nil { window.center() }
-        resultWindow = window
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }

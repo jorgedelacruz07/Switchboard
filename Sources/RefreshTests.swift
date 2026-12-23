@@ -98,5 +98,58 @@ func refreshSelfTest() throws {
     do { _ = try Controller.executeCommand(root: root, executable: "/bin/sleep", arguments: ["5"], log: log, timeout: 0.3) } catch ControllerError.timedOut { actionTimedOut = true }
     let logText = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
     try check(actionTimedOut && logText.contains("without completion"), "Hung action is stopped and logged")
+
+    // Missing parent directory for action logs (e.g. after macOS clears /tmp on reboot) is created automatically.
+    let nestedDir = root.appendingPathComponent("switchboard-missing-dir-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: nestedDir) }
+    let nestedLog = nestedDir.appendingPathComponent("menu-action.log")
+    let nestedStatus = try Controller.executeCommand(root: root, executable: "/bin/echo", arguments: ["created"], log: nestedLog, timeout: 5)
+    let nestedOut = (try? String(contentsOf: nestedLog, encoding: .utf8)) ?? ""
+    try check(nestedStatus == 0 && nestedOut == "created\n", "executeCommand creates missing parent directory for action log")
+
+    // Lock contention (exit 75) and transient failures stay distinct from a valid empty Git map.
+    try check(Controller.parseGitStatusResult(CommandResult(status: 75, output: "Git refresh already in progress.\n")) == .busy, "Exit 75 reports busy so cached Git state is preserved")
+    try check(Controller.parseGitStatusResult(CommandResult(status: 255, output: "")) == .failed, "SSH failure reports failed so cached Git state is preserved")
+    try check(Controller.parseGitStatusResult(nil) == .failed, "Nil command result reports failed")
+    let validGitJSON = #"{"demo":{"dirty":1,"ahead":0,"behind":0,"branch":"main","repos":[{"name":"Demo","path":"Demo","branch":"main","dirty":1,"ahead":0,"behind":0,"samples":[" M a.txt"]}]}}"#
+    if case .updated(let parsedGit) = Controller.parseGitStatusResult(CommandResult(status: 0, output: validGitJSON)) {
+        try check(parsedGit["demo"]?.dirty == 1, "Valid Git payload decodes into updated outcome")
+    } else {
+        try check(false, "Valid Git payload should decode as updated")
+    }
+
+    // Remote SSH commands export PATH and reject invalid keys.
+    let restartArgs = Controller.remoteDevControl(action: "restart", key: "demo", projects: [demo])
+    try check(restartArgs?.last?.contains(Controller.miniPathExport) == true && restartArgs?.last?.contains("./project-dev.sh restart demo") == true, "Remote restart exports tool PATH before invoking project-dev.sh")
+    let quickArgs = Controller.remoteQuickArguments(key: "demo", projects: [demo])
+    try check(quickArgs?.last?.contains(Controller.miniPathExport) == true && quickArgs?.last?.contains("./project-dev.sh quick demo") == true && quickArgs?.contains("-T") == true, "Remote quick runs non-TTY with tool PATH")
+    let deployArgs = Controller.remoteDeployArguments(key: "demo", projects: [demo])
+    try check(deployArgs?.last?.contains(Controller.miniPathExport) == true && deployArgs?.last?.contains("./project-deploy.sh demo") == true && deployArgs?.contains("-T") == true, "Remote deploy runs non-TTY with tool PATH")
+    try check(Controller.remoteLogsArguments(key: "demo")?.last?.contains("/tmp/project-dev-logs/demo-dev.log") == true, "Remote logs reads Mini dev log for valid key")
+    try check(Controller.remoteLogsArguments(key: "../evil") == nil && Controller.remoteQuickArguments(key: "../evil", projects: [demo]) == nil, "Invalid remote keys are rejected")
+
+    // Offline hint overrides generic SSH message when provided (e.g. Tailscale stopped).
+    do {
+        _ = try MiniRuntime(result: CommandResult(status: 255, output: ""), cachedCatalog: nil, offlineDetail: "Tailscale is stopped on this Mac.")
+        try check(false, "Exit 255 should throw")
+    } catch {
+        try check(error.localizedDescription == "Tailscale is stopped on this Mac.", "Offline hint surfaces clearly on SSH exit 255")
+    }
+
+    // Client snapshot populates Mini Mongo/Redis status from MiniRuntime ports without extra SSH calls.
+    let infraPacket = """
+    switchboard-mini-v2
+    stamp 1:2:3.01:4.01:5
+    n127.0.0.1:27018
+    n127.0.0.1:6380
+    n127.0.0.1:5173
+    switchboard-catalog
+    demo\tMini Demo\t\t5173
+    """
+    let infraMini = try MiniRuntime(result: CommandResult(status: 0, output: infraPacket), cachedCatalog: nil)
+    try check(infraMini.ports.contains(27018) && infraMini.ports.contains(6380), "Mini runtime captures Mongo and Redis listeners")
+    let (_, clientRemote) = try Controller.snapshot(root: workspace, role: .client, gitMap: [:], miniRuntime: infraMini, projects: infraMini.catalog.projects)
+    try check(clientRemote.hostReachable == true && clientRemote.miniMongoActive && clientRemote.miniRedisActive, "Client snapshot exposes Mini Mongo and Redis status")
+
     print("Switchboard: refresh cadence and command timeout checks passed (\(checks)).")
 }

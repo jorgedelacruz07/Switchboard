@@ -6,9 +6,14 @@ struct MiniRuntime {
     let ports: Set<Int>
     let liveKeys: Set<String>
 
-    init(result: CommandResult, cachedCatalog: MiniCatalog?) throws {
+    init(result: CommandResult, cachedCatalog: MiniCatalog?, offlineDetail: String? = nil) throws {
         guard result.status == 0 else {
-            let detail = result.status == 255 ? "Check the macmini SSH connection." : "Check the Mini's launcher catalog and TCP listeners."
+            let detail: String
+            if let offlineDetail, !offlineDetail.isEmpty {
+                detail = offlineDetail
+            } else {
+                detail = result.status == 255 ? "Check the macmini SSH connection." : "Check the Mini's launcher catalog and TCP listeners."
+            }
             throw Self.failure(detail)
         }
         let sections = result.output.components(separatedBy: "\nswitchboard-catalog\n")
@@ -112,9 +117,21 @@ struct ClientTunnels {
 
 extension Controller {
     static let listenerArguments = ["-w", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]
+    static let miniPathExport = #"export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH""#
 
     static func miniSSHArguments(_ script: String) -> [String] {
         ["-n", "-T", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "macmini", script]
+    }
+
+    static func tailscaleOfflineHint(root: URL) -> String? {
+        let candidates = ["/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
+        guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+              let result = try? command(executable, ["status"], root: root, timeout: 2) else { return nil }
+        let lowered = result.output.lowercased()
+        if lowered.contains("tailscale is stopped") || lowered.contains("logged out") || lowered.contains("not running") {
+            return "Tailscale is stopped on this Mac. Connect Tailscale to reach macmini."
+        }
+        return nil
     }
 
     static func miniRuntime(root: URL, cachedCatalog: MiniCatalog? = nil) throws -> MiniRuntime {
@@ -145,7 +162,8 @@ extension Controller {
         """#
         let invocation = "/bin/sh -c " + shellQuote(script) + " switchboard " + shellQuote(cachedCatalog?.stamp ?? "")
         let result = try command("/usr/bin/ssh", miniSSHArguments(invocation), root: root, timeout: 10, includeStderr: false)
-        return try MiniRuntime(result: result, cachedCatalog: cachedCatalog)
+        let offlineHint = result.status == 255 ? tailscaleOfflineHint(root: root) : nil
+        return try MiniRuntime(result: result, cachedCatalog: cachedCatalog, offlineDetail: offlineHint)
     }
 
     static func clientState(project: Project, mini: MiniRuntime?, forwarded: Set<Int>, git: ProjectGitStatus? = nil) -> ProjectStatus {
@@ -164,8 +182,50 @@ extension Controller {
     static func remoteDevControl(action: String, key: String, projects: [Project]) -> [String]? {
         guard action == "stop" || action == "restart", validRemoteKey(key),
               let args = arguments(action: action, key: key, projects: projects.filter { !$0.archived }) else { return nil }
-        let script = #"cd "$HOME/Projects" && NO_OPEN=1 exec /bin/bash ./project-dev.sh "# + args.joined(separator: " ")
+        let script = miniPathExport + #" && cd "$HOME/Projects" && NO_COLOR=1 NO_OPEN=1 exec /bin/bash ./project-dev.sh "# + args.joined(separator: " ")
         return miniSSHArguments(script)
+    }
+
+    static func remoteQuickArguments(key: String, projects: [Project]) -> [String]? {
+        guard validRemoteKey(key),
+              projects.contains(where: { $0.key == key && $0.launcherManaged && !$0.archived }) else { return nil }
+        let script = miniPathExport + #" && cd "$HOME/Projects" && NO_COLOR=1 PAGER=cat GIT_PAGER=cat exec /bin/bash ./project-dev.sh quick "# + key
+        return miniSSHArguments(script)
+    }
+
+    static func remoteDeployArguments(key: String, projects: [Project]) -> [String]? {
+        guard validRemoteKey(key),
+              projects.contains(where: { $0.key == key && $0.launcherManaged && !$0.archived }) else { return nil }
+        let script = miniPathExport + #" && cd "$HOME/Projects" && NO_COLOR=1 exec /bin/bash ./project-deploy.sh "# + key
+        return miniSSHArguments(script)
+    }
+
+    static func remoteLogsArguments(key: String, maxLines: Int = 250) -> [String]? {
+        guard validRemoteKey(key) else { return nil }
+        let count = max(1, min(maxLines, 1000))
+        let script = """
+        file="/tmp/project-dev-logs/\(key)-dev.log"
+        if [ ! -f "$file" ]; then
+          printf 'No remote logs found at %s on macmini. Start this project first.\\n' "$file"
+          exit 0
+        fi
+        /usr/bin/tail -n \(count) "$file"
+        """
+        return miniSSHArguments(script)
+    }
+
+    static func remoteLogs(root: URL, key: String, maxLines: Int = 250) throws -> String {
+        guard let args = remoteLogsArguments(key: key, maxLines: maxLines) else {
+            throw NSError(domain: "Switchboard", code: 15, userInfo: [NSLocalizedDescriptionKey: "Invalid project key for remote logs."])
+        }
+        let result = try command("/usr/bin/ssh", args, root: root, timeout: 8)
+        guard result.status == 0 else {
+            let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(domain: "Switchboard", code: Int(result.status), userInfo: [
+                NSLocalizedDescriptionKey: detail.isEmpty ? "Could not read remote logs from macmini." : detail
+            ])
+        }
+        return String(result.output.suffix(50000))
     }
 
     static func validRemoteKey(_ key: String) -> Bool {

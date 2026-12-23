@@ -51,17 +51,19 @@ The original integration uses [projects-tools](https://github.com/jorgedelacruz0
 ## Mini workspace and Air remote client
 
 The Mini holds authoritative code, Git state, dev servers and agents. The Air
-opens existing Mini folders with **Open Mini Project in Cursor** and previews
-servers through the existing SSH tunnel. Project keys and directories come from
-the parent launcher catalog; no second launcher or personal home path is stored
-here. Cursor's CLI (or its app-bundled executable) receives the remote path as a
-literal argument after SSH resolves and checks the folder on `macmini`.
+opens existing Mini folders with **Open Mini Project in Antigravity IDE** (or
+Cursor when Antigravity IDE is unavailable) and previews servers through the
+existing SSH tunnel. Project keys and directories come from the parent launcher
+catalog; no second launcher or personal home path is stored here. The editor
+CLI (`antigravity-ide` or `cursor`, or its app-bundled executable) receives the
+remote path as a literal argument after SSH resolves and checks the folder on
+`macmini`.
 
 **Start Remote Work** delegates `project-remote.sh work <key>` with `NO_OPEN=1`
 and without `--sync`. It preserves unfinished Mini work and is available even
 when the legacy baton belongs to the Mini or is unavailable. The parent launcher
 owns directory preflight, start/reuse, tunneling and HTTP readiness; nonzero
-launcher, SSH and Cursor failures appear in the action result. No installed app
+launcher, SSH and editor failures appear in the action result. No installed app
 or live service is changed by tests.
 
 Client source transfer, workspace handoff, Align and Air Git-write controls are
@@ -71,11 +73,15 @@ changes do not update installed binaries: build/install remains a separate,
 explicit operation on each device.
 
 The Air reads the Mini launcher catalog and listener state over the `macmini`
-SSH connection. The last Mini catalog stays visible for the app session during
-an outage, with runtime marked **Status Unavailable**. Project server actions
-become available after the Mini status refresh succeeds. **Open Mini Project in
-Cursor** also works as an independent action when a project has no dev server.
-Project links and visibility preferences come from the Air's local configuration.
+SSH connection on the one-minute cadence, on wake from sleep, on menu open (with
+a cooldown), and after project actions—independent of the five-minute Git scan.
+The last Mini catalog stays visible for the app session during an outage (or
+falls back to the local workspace catalog for display only on an offline boot),
+with runtime marked **Status Unavailable**. Project server actions become
+available after the Mini status refresh succeeds. **Open Mini Project in
+Antigravity IDE** also works as an independent action when a project has no dev
+server. Project links and visibility preferences come from the Air's local
+configuration.
 
 ## Dual-Role Architecture (Host vs Client)
 
@@ -84,11 +90,12 @@ Switchboard supports both machines in the Multi-Mac development topology:
 - **Host Mode (Mac Mini):** Direct server control. Manages local Node/Vite processes via `project-dev.sh`, monitors Mac Mini memory footprint, and exposes local port status.
 - **Client Mode (MacBook Air):** Controls development on the Mini and previews it through local SSH forwarding.
   - **Dev Tunnel (`macmini-tunnel`):** Connects, disconnects or reconnects the configured SSH forwards through the workspace tunnel adapter.
-  - **Docker Remote:** Connects or disconnects the remote Docker socket tunnel (MongoDB `:27018` and Redis `:6380`).
+  - **Docker Remote:** Connects or disconnects the remote Docker socket tunnel (MongoDB `:27018` and Redis `:6380`) and displays Mini shared infra availability.
   - **Per-Project Session (`work <proj>`):** Uses existing Mini sources, starts or reuses its dev server, verifies the tunnel and HTTP readiness; does not sync or reconcile Git.
-  - **Stop or Restart:** Runs the Mini launcher over SSH and reports its exit status. The shared tunnel remains available.
-  - **Remote Editor:** Opens the catalog project directory in Cursor Remote SSH.
-  - **Open Dev Preview:** Checks the forwarded URL over HTTP before opening the browser.
+  - **Stop, Restart, Quick Check or Deploy:** Runs the Mini launcher/deployer over non-interactive SSH with full tool `PATH` and reports its exit status. The shared tunnel remains available.
+  - **Remote Logs:** Tails `/tmp/project-dev-logs/<key>-dev.log` on the Mini into the result viewer.
+  - **Remote Editor:** Opens the catalog project directory in Antigravity IDE Remote SSH (falling back to Cursor if present).
+  - **Open Dev Preview:** Checks the IPv4 forwarded URL (`127.0.0.1:<port>`) over HTTP before opening `http://localhost:<port>` in the browser.
 
 Role detection is automatic based on machine hostname (`mac-mini` = host, others = client), and can be toggled in the menu under _Role_ or via `./switchboard.sh role client|host|auto`.
 
@@ -466,8 +473,10 @@ The example uses literal `\t` markers for readability; the launcher emits actual
 The project catalog is read from the launcher rather than copied into app settings.
 Both roles reuse its output while the launcher file identity and metadata remain
 stable. The host reads listeners every minute. The client checks local listeners
-on the same cadence and refreshes Mini status over SSH on the five-minute Git
-schedule, on menu open with a cooldown, and after project actions. A ready
+and Mini listeners/cached catalog on the same one-minute cadence, on wake from
+sleep, on menu open with a cooldown, and after project actions; Git status stays
+on its separate five-minute cadence and preserves the last valid snapshot on lock
+contention or transient SSH errors. A ready
 client port requires both a Mini listener reachable through loopback and a
 loopback listener owned by the configured Air dev tunnel.
 The app passes `ROOT` (the workspace), `LOG_DIR` (`/tmp/project-dev-logs`), and

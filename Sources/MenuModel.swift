@@ -56,6 +56,7 @@ struct MenuPreferences: Equatable {
 
 enum RefreshPolicy {
     static let gitRefreshInterval: TimeInterval = 300
+    static let miniRuntimeMaxAge: TimeInterval = 360
     static let menuOpenSnapshotCooldown: TimeInterval = 15
     static let menuOpenGitCooldown: TimeInterval = 60
 
